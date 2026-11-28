@@ -27,7 +27,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .clip.off{opacity:.45}
 .phone{width:150px;aspect-ratio:9/16;background:#0d0f22;border-radius:14px;position:relative;overflow:hidden}
 .phone video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.phone b{position:absolute;left:6px;right:6px;bottom:44px;color:#fff;font-weight:800;font-size:15px;line-height:1.15;text-align:center;text-shadow:0 1px 3px #000}
+.phone b{position:absolute;left:6px;right:6px;bottom:44px;color:var(--base,#fff);font-weight:800;font-size:15px;line-height:1.15;text-align:center;text-shadow:0 1px 3px #000}
 .phone b i{font-style:normal;color:var(--hi)}.up .phone b{text-transform:uppercase}
 .head{display:flex;gap:12px;align-items:center;margin-bottom:12px}
 .head input{flex:1;font-weight:600;font-size:18px;background:transparent;border:0;border-bottom:1.5px solid var(--line);border-radius:0;padding:4px 0}
@@ -41,6 +41,8 @@ details{margin-top:12px;color:var(--mute)}summary{cursor:pointer;font-weight:600
 .words input.out{opacity:.35}
 .opts{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:6px 0 20px}
 .outs{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px}.outs a{color:var(--cobalt);font-weight:600}.outs img{width:90px;border-radius:8px;display:block}
+.cstyle{display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-top:12px;color:var(--mute)}
+.cstyle input[type=color]{width:38px;height:32px;padding:0;border:1.5px solid var(--line);border-radius:8px;background:var(--card);cursor:pointer;vertical-align:middle}
 @media(max-width:640px){.clip{grid-template-columns:1fr}.phone{margin:auto}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -58,7 +60,7 @@ details{margin-top:12px;color:var(--mute)}summary{cursor:pointer;font-weight:600
 <div id="prog" class="prog" hidden><div class="track" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="fill" id="fill"></div></div><button class="ghost" id="pause">Pause</button><button class="ghost" id="cancel">Cancel</button></div>
 <div id="drop" class="drop">Drop a video file here <span style="display:block;margin-top:10px">or <button class="ghost" id="browse">Browse files</button></span></div>
 <div id="opts" class="opts" hidden>
-<label>Caption style <select id="style"><option value="bold">Bold yellow</option><option value="clean">Clean blue</option><option value="pop">Pop (capitals)</option></select></label>
+<label>Set all clips to <select id="style"><option value="bold">Bold yellow</option><option value="clean">Clean blue</option><option value="pop">Pop (capitals)</option></select></label>
 <input type="text" id="wm" placeholder="Watermark text (optional)" aria-label="Watermark"><input type="text" id="bgm" placeholder="Music file path (optional)" aria-label="Music path">
 <button id="render">Render kept clips</button><button class="ghost" id="save">Export clips.json</button></div>
 <div id="outs" class="outs"></div><div id="list"></div>
@@ -67,6 +69,7 @@ details{margin-top:12px;color:var(--mute)}summary{cursor:pointer;font-weight:600
 <script>
 let data=null,live=false,curJob=null,saveT,resumeData=null,paused=false;const $=s=>document.querySelector(s),list=$('#list'),msg=$('#msg');
 const HI={bold:'#ffc933',clean:'#47b3ff',pop:'#ac3cff'};
+const PRESETS={bold:{hi:'#ffc933',base:'#ffffff',upper:false,size:78,margin:420},clean:{hi:'#47b3ff',base:'#ffffff',upper:false,size:60,margin:300},pop:{hi:'#ac3cff',base:'#ffffff',upper:true,size:92,margin:520}};
 const fmt=t=>{t=Math.max(0,t);return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')+'.'+String(Math.floor(t%1*10))};
 const esc=s=>s.replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
 const NOSERVER='The Studio server is not running. In a terminal run: edideck studio';
@@ -85,19 +88,20 @@ function fromFile(f){if(/\.json$/i.test(f.name))return f.text().then(t=>{try{liv
 $('#go').onclick=()=>{const u=$('#url').value.trim();if(!u){msg.textContent='Paste a link first.';return}
  analyze({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u,n:+$('#n').value})})};
 function load(d){if(!d||!Array.isArray(d.clips)){msg.textContent='No clips found in that file.';return}
- data=d;d.clips.forEach(c=>{c.keep=c.keep!==false;c.lo=c.words.length?c.words[0].s:c.start;c.hi=c.words.length?c.words[c.words.length-1].e:c.end;c.start=Math.max(c.start,c.lo);c.end=Math.min(c.end,c.hi)});
+ data=d;d.clips.forEach(c=>{c.keep=c.keep!==false;c.style=c.style||{...PRESETS[$('#style').value],preset:$('#style').value};c.lo=c.words.length?c.words[0].s:c.start;c.hi=c.words.length?c.words[c.words.length-1].e:c.end;c.start=Math.max(c.start,c.lo);c.end=Math.min(c.end,c.hi)});
  $('#opts').hidden=false;msg.textContent=d.clips.length+' clips ready for review.';draw();save()}
 const words=c=>c.words.filter(w=>w.s>=c.start-.05&&w.e<=c.end+.05&&w.w.trim());
 function caption(c,t){const ws=words(c);let i=ws.findIndex(w=>t<w.e);if(i<0)i=ws.length-1;if(i<0)return'';const g=Math.floor(i/4)*4;
  return ws.slice(g,g+4).map((w,k)=>g+k<=i&&t>=w.s?'<i>'+esc(w.w)+'</i>':esc(w.w)).join(' ')}
 function prep(){return{...data,clips:data.clips.filter(c=>c.keep).map(({keep,lo,hi,...c})=>({...c,words:c.words.filter(w=>w.w.trim())}))}}
-function draw(){list.innerHTML='';document.documentElement.style.setProperty('--hi',HI[$('#style').value]);list.classList.toggle('up',$('#style').value==='pop');
+function draw(){list.innerHTML='';
  data.clips.forEach(c=>{const el=document.createElement('section');el.className='clip'+(c.keep?'':' off');const fx=c.track&&c.track.length?c.track[0][1]*100:50;
  el.innerHTML=`<div class="phone">${live?`<video src="/api/video" preload="metadata" playsinline style="object-position:${fx}% 50%"></video>`:''}<b></b></div><div>
  <div class="head"><input type="text" aria-label="Clip title" value="${esc(c.title)}"><span class="score">Score ${c.score}</span></div>
  <div class="row"><span>Start</span><input type="range" class="a" min="${c.lo}" max="${c.hi}" step=".1" value="${c.start}"><span class="ta"></span></div>
  <div class="row"><span>End</span><input type="range" class="b" min="${c.lo}" max="${c.hi}" step=".1" value="${c.end}"><span class="tb"></span></div>
  <div class="meta"><button class="ghost play">Play clip</button><label><input type="checkbox" class="keep" ${c.keep?'checked':''}> Render this clip</label><span class="len"></span></div>
+ <div class="cstyle"><label>Caption style <select class="pre"><option value="bold">Bold yellow</option><option value="clean">Clean blue</option><option value="pop">Pop (capitals)</option><option value="custom">Custom</option></select></label><label>Highlight <input type="color" class="chi"></label><label>Text <input type="color" class="cbase"></label><label><input type="checkbox" class="cup"> Capitals</label></div>
  <details><summary>Edit captions</summary><div class="words"></div></details></div>`;
  const cap=el.querySelector('b'),v=el.querySelector('video'),box=el.querySelector('.words'),det=el.querySelector('details');
  const mark=()=>box.querySelectorAll('input').forEach((x,i)=>{const w=c.words[i];x.classList.toggle('out',w.s<c.start-.05||w.e>c.end+.05)});
@@ -110,8 +114,15 @@ function draw(){list.innerHTML='';document.documentElement.style.setProperty('--
  el.querySelector('.keep').onchange=e=>{c.keep=e.target.checked;el.classList.toggle('off',!c.keep);save()};
  let timer;el.querySelector('.play').onclick=()=>{clearInterval(timer);let t=c.start;if(v){v.currentTime=c.start;v.play()}
   timer=setInterval(()=>{if(v)t=v.currentTime;cap.innerHTML=caption(c,t);if(!v)t+=.1;if(t>=c.end){clearInterval(timer);if(v)v.pause()}},100)};
- upd();list.appendChild(el)})}
-$('#style').onchange=()=>data&&draw();
+  const pre=el.querySelector('.pre'),chi=el.querySelector('.chi'),cbase=el.querySelector('.cbase'),cup=el.querySelector('.cup');
+  const paint=()=>{const s=c.style;pre.value=s.preset||'custom';chi.value=s.hi;cbase.value=s.base;cup.checked=!!s.upper;el.style.setProperty('--hi',s.hi);el.style.setProperty('--base',s.base);el.classList.toggle('up',!!s.upper)};
+  pre.onchange=()=>{if(pre.value!=='custom')c.style={...PRESETS[pre.value],preset:pre.value};else c.style.preset='custom';paint();save()};
+  chi.oninput=()=>{c.style.hi=chi.value;c.style.preset='custom';paint();save()};
+  cbase.oninput=()=>{c.style.base=cbase.value;c.style.preset='custom';paint();save()};
+  cup.onchange=()=>{c.style.upper=cup.checked;c.style.preset='custom';paint();save()};
+  paint();
+  upd();list.appendChild(el)})}
+$('#style').onchange=()=>{if(!data)return;const v=$('#style').value;data.clips.forEach(c=>c.style={...PRESETS[v],preset:v});draw();save()};
 $('#render').onclick=async()=>{if(!live){msg.textContent='Rendering needs the Studio server and a real video: run edideck studio.';return}
  const r=await api('/api/render',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({data:prep(),opts:{style:$('#style').value,watermark:$('#wm').value,bgm:$('#bgm').value.trim()}})});
  poll(r.job,res=>{msg.textContent='Rendered '+res.length+' clips. Files are in edideck-work/clips.';$('#outs').innerHTML=res.map(x=>`<div><img src="${x.thumb}" alt=""><a href="${x.video}" download>Clip ${x.id}</a></div>`).join('')})};

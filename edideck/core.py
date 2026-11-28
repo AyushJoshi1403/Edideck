@@ -229,9 +229,21 @@ def _style(name, size, hi, base, mv, align=2):
     return f"Style: {name},Arial,{size},&H00{hi},&H00{base},&H00000000,&H64000000,1,0,0,0,100,100,0,0,1,6,0,{align},60,60,{mv},1\n"
 
 
+def _bgr(h, default):
+    """'#rrggbb' from the colour picker -> 'BBGGRR' as ASS expects."""
+    h = str(h or "").lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", h):
+        h = default
+    return (h[4:6] + h[2:4] + h[0:2]).upper()
+
+
 def ass(words, start, end, style="bold", watermark="", group=4):
     """Karaoke captions: the spoken word fills with the highlight colour as it is said."""
-    size, hi, base, mv, upper = STYLES.get(style, STYLES["bold"])
+    if isinstance(style, dict):
+        size, mv, upper = int(style.get("size", 78)), int(style.get("margin", 420)), bool(style.get("upper"))
+        hi, base = _bgr(style.get("hi"), "ffc933"), _bgr(style.get("base"), "ffffff")
+    else:
+        size, hi, base, mv, upper = STYLES.get(style, STYLES["bold"])
 
     def t(x):
         x = max(0.0, x - start)
@@ -290,7 +302,7 @@ def render(video, clip, out_dir, crf=20, style="bold", watermark="", bgm=None, t
     out.mkdir(parents=True, exist_ok=True)
     n = clip["id"]
     (out / f"clip{n}.ass").write_text(ass([Word(**x) for x in clip["words"]], clip["start"], clip["end"],
-                                          style, watermark), encoding="utf-8")
+                                        clip.get("style") or style, watermark), encoding="utf-8")
     vf = f"crop=ih*9/16:ih:{_crop_x(clip.get('track') or [])}:0,scale=1080:1920,ass=clip{n}.ass"
     cmd = ["ffmpeg", "-y", "-ss", f"{clip['start']:.3f}", "-i", str(Path(video).resolve())]
     if bgm:
