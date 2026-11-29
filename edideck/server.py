@@ -70,7 +70,7 @@ def render(job, data, opts):
     done, total = [], len(data["clips"])
     for i, c in enumerate(data["clips"]):
         step(job, f"Rendering clip {i + 1} of {total}", 100 * i / total)
-        p = core.render(data["source"], c, WORK / "clips", style=opts.get("style", "bold"),
+        p = core.render(data["source"], c, WORK / "clips", style=opts.get("style", "bold"), crf=int(opts.get("crf", 18)), quality=opts.get("quality", "source"),
                         watermark=opts.get("watermark", ""), bgm=opts.get("bgm") or None)
         done.append({"id": c["id"], "video": "/files/" + p.name, "thumb": f"/files/thumb{c['id']}.jpg"})
     return done
@@ -181,3 +181,4 @@ def serve(port=8765):
     print("Edideck Studio running at", url, "(Ctrl+C to stop)")
     webbrowser.open(url)
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+    

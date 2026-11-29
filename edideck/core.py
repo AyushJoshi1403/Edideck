@@ -1,6 +1,6 @@
 """Edideck core: transcribe -> pick -> caption -> frame -> render."""
 from __future__ import annotations
-import json, re, statistics, subprocess, sys, urllib.request
+import json, os, re, statistics, subprocess, sys, urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -159,7 +159,7 @@ def pick(words, n=5, lo=20, hi=55):
 #     dest = Path(dest)
 #     for old in dest.glob("source.*"):
 #         old.unlink()
-#     r = subprocess.run([sys.executable, "-m", "yt_dlp", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format",
+#     r = subprocess.run([sys.executable, "-m", "yt_dlp", "-f", f"bv*[height<={os.environ.get('EDIDECK_MAX_HEIGHT', '1080')}]+ba/b", "--merge-output-format",
 #                         "mp4", "--no-playlist", "-o", str(dest / "source.%(ext)s"), url], capture_output=True, text=True)
 #     files = sorted(dest.glob("source.*"))
 #     if r.returncode or not files:
@@ -172,7 +172,7 @@ def download(url, dest):
     dest = Path(dest)
     for old in dest.glob("source.*"):
         old.unlink()
-    r = subprocess.run([sys.executable, "-m", "yt_dlp", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format",
+    r = subprocess.run([sys.executable, "-m", "yt_dlp", "-f", f"bv*[height<={os.environ.get('EDIDECK_MAX_HEIGHT', '1080')}]+ba/b", "--merge-output-format",
                         "mp4", "--no-playlist", "-o", str(dest / "source.%(ext)s"), url], capture_output=True, text=True)
     files = sorted(dest.glob("source.*"))
     if r.returncode or not files:
@@ -214,8 +214,8 @@ def choose(words, n=5, llm=None):
     return pool
 
 
-STYLES = {"bold": (78, "33C9FF", "FFFFFF", 420, False), "clean": (60, "FFB347", "FFFFFF", 300, False),
-          "pop": (92, "FF3CAC", "FFFFFF", 520, True)}  # size, highlight (BGR), base (BGR), margin, uppercase
+STYLES = {"bold": (78, "33C9FF", "FFFFFF", 300, False), "clean": (60, "FFB347", "FFFFFF", 220, False),
+          "pop": (92, "FF3CAC", "FFFFFF", 400, True)}  # size, highlight (BGR), base (BGR), margin, uppercase
 
 
 def _head(styles):
@@ -240,7 +240,7 @@ def _bgr(h, default):
 def ass(words, start, end, style="bold", watermark="", group=4):
     """Karaoke captions: the spoken word fills with the highlight colour as it is said."""
     if isinstance(style, dict):
-        size, mv, upper = int(style.get("size", 78)), int(style.get("margin", 420)), bool(style.get("upper"))
+        size, mv, upper = int(style.get("size", 78)), int(style.get("margin", 300)), bool(style.get("upper"))
         hi, base = _bgr(style.get("hi"), "ffc933"), _bgr(style.get("base"), "ffffff")
     else:
         size, hi, base, mv, upper = STYLES.get(style, STYLES["bold"])
@@ -249,6 +249,8 @@ def ass(words, start, end, style="bold", watermark="", group=4):
         x = max(0.0, x - start)
         return f"{int(x // 3600)}:{int(x % 3600 // 60):02d}:{x % 60:05.2f}"
     ws = [x for x in words if x.s >= start - 0.05 and x.e <= end + 0.05]
+    if isinstance(style, dict) and style.get("off"):
+        ws = []  # captions switched off for this clip
     rows = []
     for i in range(0, len(ws), group):
         c = ws[i:i + group]
@@ -297,13 +299,15 @@ def _crop_x(pts):
     return f"max(0\\,min(iw-ow\\,{expr}))"
 
 
-def render(video, clip, out_dir, crf=20, style="bold", watermark="", bgm=None, thumb=True):
+def render(video, clip, out_dir, crf=18, style="bold", watermark="", bgm=None, thumb=True, quality="source"):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     n = clip["id"]
     (out / f"clip{n}.ass").write_text(ass([Word(**x) for x in clip["words"]], clip["start"], clip["end"],
                                         clip.get("style") or style, watermark), encoding="utf-8")
-    vf = f"crop=ih*9/16:ih:{_crop_x(clip.get('track') or [])}:0,scale=1080:1920,ass=clip{n}.ass"
+    scale = ",scale=1080:1920" if quality == "fhd" else ""  # "source" keeps the original pixels
+    vf = (f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:{_crop_x(clip.get('track') or [])}:0"
+          f"{scale},ass=clip{n}.ass")
     cmd = ["ffmpeg", "-y", "-ss", f"{clip['start']:.3f}", "-i", str(Path(video).resolve())]
     if bgm:
         cmd += ["-stream_loop", "-1", "-i", str(Path(bgm).resolve())]
@@ -313,7 +317,7 @@ def render(video, clip, out_dir, crf=20, style="bold", watermark="", bgm=None, t
                 "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]", "-map", "[v]", "-map", "[a]"]
     else:
         cmd += ["-vf", vf]
-    cmd += ["-c:v", "libx264", "-crf", str(crf), "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", f"clip{n}.mp4"]
+    cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", f"clip{n}.mp4"]
     r = subprocess.run(cmd, cwd=out, capture_output=True, text=True)
     if r.returncode:
         (out / f"clip{n}.log").write_text(r.stderr, encoding="utf-8")

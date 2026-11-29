@@ -16,7 +16,7 @@ def main(argv=None):
     a.add_argument("--model", default="small")
     r = sub.add_parser("render", help="render a clips.json")
     r.add_argument("clips_json")
-    r.add_argument("--crf", type=int, default=20)
+    r.add_argument("--crf", type=int, default=18)
     r.add_argument("--style", choices=list(core.STYLES), default="bold")
     r.add_argument("--watermark", default="")
     r.add_argument("--bgm", help="background music file")
@@ -47,3 +47,4 @@ def main(argv=None):
     data = json.loads(path.read_text(encoding="utf-8"))
     for c in data["clips"]:
         print("rendered", core.render(data["source"], c, path.parent / "clips", args.crf, args.style, args.watermark, args.bgm))
+        
