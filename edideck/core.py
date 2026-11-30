@@ -328,3 +328,40 @@ def render(video, clip, out_dir, crf=18, style="bold", watermark="", bgm=None, t
         subprocess.run(["ffmpeg", "-y", "-i", f"clip{n}.mp4", "-ss", "1", "-frames:v", "1", "-vf", f"ass=thumb{n}.ass",
                         f"thumb{n}.jpg"], cwd=out, capture_output=True)
     return out / f"clip{n}.mp4"
+
+
+def duration(video):
+    """Length of a video in seconds (0.0 if it cannot be read)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def cut(video, start, end, out_file, vertical=False, crf=18, quality="source", focus=0.5):
+    """Cut one part of a video. Every part is encoded the same way so parts can be joined later."""
+    vf = []
+    if vertical:
+        vf.append(f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:max(0\\,min(iw-ow\\,{focus}*iw-ow/2)):0")
+        if quality == "fhd":
+            vf.append("scale=1080:1920")
+    cmd = ["ffmpeg", "-y", "-ss", f"{start:.3f}", "-i", str(Path(video).resolve()), "-t", f"{end - start:.3f}"]
+    if vf:
+        cmd += ["-vf", ",".join(vf)]
+    cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-b:a", "192k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", str(out_file)]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("ffmpeg failed while cutting: " + r.stderr[-300:])
+
+
+def join(files, out_file):
+    """Join already-matching parts into one video without re-encoding."""
+    lst = Path(out_file).with_suffix(".txt")
+    lst.write_text("".join(f"file '{Path(f).resolve().as_posix()}'\n" for f in files), encoding="utf-8")
+    r = subprocess.run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy",
+                        "-movflags", "+faststart", str(out_file)], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("ffmpeg failed while joining: " + r.stderr[-300:])

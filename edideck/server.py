@@ -76,6 +76,37 @@ def render(job, data, opts):
     return done
 
 
+def prepare(job, src):
+    step(job, "Preparing a preview", 20)
+    core.proxy(src, WORK / "proxy.mp4")
+    return {"duration": core.duration(src)}
+
+
+def edit(job, data):
+    """Manual editor: cut the chosen parts, then optionally join them."""
+    found = sorted(WORK.glob("source.*"))
+    if not found:
+        raise RuntimeError("Upload a video first.")
+    segs = [(float(s["start"]), float(s["end"])) for s in data.get("segments", []) if float(s["end"]) > float(s["start"])]
+    if not segs:
+        raise RuntimeError("Add at least one segment.")
+    out = WORK / "edits"
+    out.mkdir(parents=True, exist_ok=True)
+    for old in out.glob("*"):
+        old.unlink()
+    vertical, files = data.get("fit") == "vertical", []
+    for i, (a, b) in enumerate(segs, 1):
+        step(job, f"Cutting part {i} of {len(segs)}", 90 * (i - 1) / len(segs))
+        f = out / f"part{i}.mp4"
+        core.cut(found[0], a, b, f, vertical, quality=data.get("quality", "source"))
+        files.append(f)
+    if data.get("mode") == "join" and len(files) > 1:
+        step(job, "Joining the parts", 92)
+        core.join(files, out / "joined.mp4")
+        return [{"name": "joined.mp4", "video": "/edits/joined.mp4"}]
+    return [{"name": f.name, "video": "/edits/" + f.name} for f in files]
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -120,7 +151,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/index.html"):
             return self._file(PAGE, "text/html; charset=utf-8")
-        if self.path == "/api/video":
+        if self.path.split("?")[0] == "/api/video":
             return self._file(WORK / "proxy.mp4", "video/mp4")
         if self.path == "/api/project":  # last saved review, if its preview video still exists
             f = WORK / "project.json"
@@ -128,6 +159,8 @@ class H(BaseHTTPRequestHandler):
             return self._json({"data": json.loads(f.read_text(encoding="utf-8")) if ok else None})
         if self.path.startswith("/api/job/"):
             return self._json(JOBS.get(self.path.split("/")[-1], {"status": "error", "msg": "unknown job"}))
+        if self.path.startswith("/edits/"):
+            return self._file(WORK / "edits" / Path(unquote(self.path[7:])).name, "video/mp4")
         if self.path.startswith("/files/"):
             name = Path(self.path[7:]).name
             return self._file(WORK / "clips" / name, "image/jpeg" if name.endswith(".jpg") else "video/mp4")
@@ -151,6 +184,23 @@ class H(BaseHTTPRequestHandler):
             tmp.write_bytes(self.rfile.read(length))
             tmp.replace(WORK / "project.json")
             return self._json({"ok": True})
+        if self.path == "/api/upload":
+            WORK.mkdir(exist_ok=True)
+            for old in WORK.glob("source.*"):
+                old.unlink()
+            src = WORK / ("source" + Path(unquote(self.headers.get("X-Name", "v.mp4"))).suffix[:8])
+            with open(src, "wb") as f:
+                left = length
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            return self._json({"job": start(lambda j: prepare(j, src))})
+        if self.path == "/api/edit":
+            body = json.loads(self.rfile.read(length))
+            return self._json({"job": start(lambda j: edit(j, body))})
         if self.path == "/api/render":
             body = json.loads(self.rfile.read(length))
             return self._json({"job": start(lambda j: render(j, body["data"], body.get("opts", {})))})
@@ -181,4 +231,3 @@ def serve(port=8765):
     print("Edideck Studio running at", url, "(Ctrl+C to stop)")
     webbrowser.open(url)
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
-    
