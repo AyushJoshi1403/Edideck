@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8">
+<link rel="icon" href="data:,">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Edideck Studio</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -72,6 +73,19 @@ details{margin-top:12px;color:var(--mute)}summary{cursor:pointer;font-weight:600
 <input type="text" id="wm" placeholder="Watermark text (optional)" aria-label="Watermark"><input type="text" id="bgm" placeholder="Music file path (optional)" aria-label="Music path">
 <label>Output <select id="quality"><option value="source">Same as source</option><option value="fhd">1080×1920</option></select></label><button id="render">Render kept clips</button><button class="ghost" id="save">Export clips.json</button></div>
 <div id="outs" class="outs"></div><div id="list"></div>
+</div>
+<div id="manual" hidden>
+<p class="lead">Load any video, mark the parts you want, reorder them, then export separate clips or one joined video.</p>
+<div id="mdrop" class="drop">Drop a video file here <span style="display:block;margin-top:10px">or <button class="ghost" id="mbrowse">Browse files</button></span></div>
+<input type="file" id="mfile" accept="video/*,.mov,.mkv,.mp4,.webm,.avi" hidden>
+<span id="mmsg" role="status" class="lead"></span>
+<div id="meditor" hidden>
+<video id="mv" class="mv" controls playsinline></video>
+<div id="tl" aria-label="Timeline"></div>
+<div class="bar"><button class="ghost" id="min">Set start here</button><button id="madd">Set end here and add segment</button><span id="mmark" class="lead" style="margin:0"></span></div>
+<div id="mlist"></div><p id="mtotal" class="lead"></p>
+<div class="opts"><label>Export as <select id="mmode"><option value="join">One joined video</option><option value="separate">Separate clips</option></select></label><label>Shape <select id="mfit"><option value="original">Keep original</option><option value="vertical">9:16 vertical</option></select></label><label>Size <select id="mq"><option value="source">Same as source</option><option value="fhd">1080p (vertical only)</option></select></label><button id="mexport">Export</button></div>
+<div id="mouts" class="mouts"></div></div></div>
 </main>
 
 <script>
@@ -146,6 +160,57 @@ $('#demo').onclick=()=>{const T='Nobody tells you the real secret of editing. Cu
  let t=2;const ws=T.map(w=>{const s=t;t+=.32+w.length*.03;return{w,s:+s.toFixed(2),e:+(t-.05).toFixed(2)}});
  live=false;load({source:'sample.mp4',clips:[{id:1,start:ws[0].s,end:ws[ws.length-1].e,score:61.4,title:'The real secret of editing',words:ws,track:[]}]})};
 $('#browse').onclick=()=>$('#file').click();
+/* ===== Tabs ===== */
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
+ const m=b.dataset.t==='manual';$('#auto').hidden=m;$('#manual').hidden=!m;msg=$(m?'#mmsg':'#msg')});
+/* ===== Manual editor ===== */
+const M={dur:0,segs:[],mark:null,stop:null},mv=$('#mv'),tl=$('#tl');
+const mdur=()=>M.dur||(isFinite(mv.duration)?mv.duration:0);
+function mUpload(f){
+ if(/\.json$/i.test(f.name)){$('#mmsg').textContent='Choose a video file here. JSON files go in the Auto clips tab.';return}
+ msg=$('#mmsg');msg.textContent='Uploading…';
+ api('/api/upload',{method:'POST',body:f,headers:{'X-Name':encodeURIComponent(f.name)}}).then(r=>poll(r.job,d=>{
+  M.dur=(d&&d.duration)||0;M.segs=[];M.mark=null;$('#mmark').textContent='';$('#mouts').innerHTML='';
+  mv.src='/api/video?t='+Date.now();$('#meditor').hidden=false;
+  msg.textContent='Video ready. Play it, set a start, then set an end to add a part.';mDraw()}))}
+mv.onloadedmetadata=()=>{if(isFinite(mv.duration)&&mv.duration>0){M.dur=mv.duration;mDraw()}};
+mv.ontimeupdate=()=>{if(M.stop!=null&&mv.currentTime>=M.stop){mv.pause();M.stop=null}};
+tl.onclick=e=>{const r=tl.getBoundingClientRect(),d=mdur();if(d)mv.currentTime=Math.max(0,Math.min(d,(e.clientX-r.left)/r.width*d))};
+$('#min').onclick=()=>{M.mark=+mv.currentTime.toFixed(1);$('#mmark').textContent='Start set at '+fmt(M.mark)+'. Move to the end of the part and add it.'};
+$('#madd').onclick=()=>{
+ if(M.mark==null){$('#mmark').textContent='Set the start first.';return}
+ const e=+mv.currentTime.toFixed(1);
+ if(e<M.mark+.2){$('#mmark').textContent='The end must be after the start ('+fmt(M.mark)+').';return}
+ M.segs.push({start:M.mark,end:e});M.mark=null;$('#mmark').textContent='Part added.';mDraw()};
+function mDraw(){
+ const d=mdur()||1;
+ tl.innerHTML=M.segs.map(s=>`<i style="left:${s.start/d*100}%;width:${Math.max(.5,(s.end-s.start)/d*100)}%"></i>`).join('');
+ const L=$('#mlist');L.innerHTML='';
+ M.segs.forEach((s,i)=>{
+  const el=document.createElement('div');el.className='seg';
+  el.innerHTML=`<b>${i+1}</b><input type="number" step=".1" min="0" class="s" value="${s.start}" aria-label="Part ${i+1} start"><span>to</span><input type="number" step=".1" min="0" class="e" value="${s.end}" aria-label="Part ${i+1} end"><span class="l"></span><button class="ghost pv">Preview</button><button class="ghost up" aria-label="Move up">↑</button><button class="ghost dn" aria-label="Move down">↓</button><button class="ghost rm">Remove</button>`;
+  el.querySelector('.l').textContent=(s.end-s.start).toFixed(1)+'s';
+  el.querySelector('.s').onchange=ev=>{s.start=Math.max(0,Math.min(+ev.target.value||0,s.end-.2));mDraw()};
+  el.querySelector('.e').onchange=ev=>{const m=mdur()||1e9;s.end=Math.min(m,Math.max(+ev.target.value||0,s.start+.2));mDraw()};
+  el.querySelector('.pv').onclick=()=>{mv.currentTime=s.start;M.stop=s.end;mv.play()};
+  el.querySelector('.up').onclick=()=>{if(i>0){[M.segs[i-1],M.segs[i]]=[M.segs[i],M.segs[i-1]];mDraw()}};
+  el.querySelector('.dn').onclick=()=>{if(i<M.segs.length-1){[M.segs[i+1],M.segs[i]]=[M.segs[i],M.segs[i+1]];mDraw()}};
+  el.querySelector('.rm').onclick=()=>{M.segs.splice(i,1);mDraw()};
+  L.appendChild(el)});
+ const tot=M.segs.reduce((a,s)=>a+s.end-s.start,0);
+ $('#mtotal').textContent=M.segs.length?M.segs.length+' part'+(M.segs.length>1?'s':'')+', '+tot.toFixed(1)+'s in total':'No parts yet.'}
+$('#mexport').onclick=async()=>{
+ msg=$('#mmsg');if(!M.segs.length){msg.textContent='Add at least one part first.';return}
+ const r=await api('/api/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({segments:M.segs,mode:$('#mmode').value,fit:$('#mfit').value,quality:$('#mq').value})});
+ poll(r.job,res=>{
+  msg.textContent='Exported '+res.length+' file'+(res.length>1?'s':'')+'. They are also saved in edideck-work/edits.';
+  $('#mouts').innerHTML=res.map(x=>`<div><video src="${x.video}" controls playsinline></video><a href="${x.video}" download="${x.name}">Download ${x.name}</a></div>`).join('')+(res.length>1?'<button class="ghost" id="mdl">Download all</button>':'');
+  const b=$('#mdl');if(b)b.onclick=()=>res.forEach((x,i)=>setTimeout(()=>{const a=document.createElement('a');a.href=x.video;a.download=x.name;a.click()},i*500))})};
+$('#mbrowse').onclick=()=>$('#mfile').click();
+$('#mfile').onchange=e=>{e.target.files[0]&&mUpload(e.target.files[0]);e.target.value=''};
+const md=$('#mdrop');md.ondragover=e=>{e.preventDefault();md.classList.add('over')};md.ondragleave=()=>md.classList.remove('over');
+md.ondrop=e=>{e.preventDefault();md.classList.remove('over');e.dataTransfer.files[0]&&mUpload(e.dataTransfer.files[0])};
 </script>
 </body>
 </html>
