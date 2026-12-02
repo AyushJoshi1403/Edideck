@@ -26,13 +26,6 @@ def step(job, msg, pct):
     job.update(msg=msg, pct=int(pct))
 
 
-# def step(job, msg, pct):
-#     """Report progress, and stop here if the user pressed Cancel."""
-#     if job.get("cancel"):
-#         raise core.Cancelled()
-#     job.update(msg=msg, pct=int(pct))
-
-
 def start(fn):
     jid = uuid.uuid4().hex[:8]
     job = JOBS[jid] = {"status": "running", "msg": "Starting", "pct": 0}
