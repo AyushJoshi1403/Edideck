@@ -22,6 +22,7 @@ input[type=text],input[type=number],select{font:inherit;color:var(--ink);backgro
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
 .drop{border:2px dashed var(--line);border-radius:16px;padding:24px;text-align:center;color:var(--mute);margin-bottom:22px}
 .drop.over{border-color:var(--cobalt);color:var(--ink)}
+.resume{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:12px 16px;margin-bottom:16px}
 .prog{display:flex;gap:12px;align-items:center;margin:0 0 16px}.track{flex:1;height:10px;border-radius:99px;background:var(--line);overflow:hidden}
 .fill{height:100%;width:0;background:var(--cobalt);transition:width .4s}
 .clip{display:grid;grid-template-columns:150px 1fr;gap:22px;background:var(--card);border-radius:16px;padding:20px;margin-bottom:16px;box-shadow:0 1px 0 var(--line)}
@@ -76,6 +77,10 @@ details{margin-top:12px;color:var(--mute)}summary{cursor:pointer;font-weight:600
 </div>
 <div id="manual" hidden>
 <p class="lead">Load any video, mark the parts you want, reorder them, then export separate clips or one joined video.</p>
+<div id="mresume" class="resume" hidden>
+  <span id="mresumetxt"></span>
+  <button class="ghost" id="mresumebtn">Resume manual project</button>
+</div>
 <div id="mdrop" class="drop">Drop a video file here <span style="display:block;margin-top:10px">or <button class="ghost" id="mbrowse">Browse files</button></span></div>
 <input type="file" id="mfile" accept="video/*,.mov,.mkv,.mp4,.webm,.avi" hidden>
 <span id="mmsg" role="status" class="lead"></span>
@@ -89,7 +94,7 @@ details{margin-top:12px;color:var(--mute)}summary{cursor:pointer;font-weight:600
 </main>
 
 <script>
-let data=null,live=false,curJob=null,saveT,resumeData=null,paused=false;const $=s=>document.querySelector(s),list=$('#list');let msg=$('#msg');
+let data=null,live=false,curJob=null,saveT,mSaveT,resumeData=null,paused=false;const $=s=>document.querySelector(s),list=$('#list');let msg=$('#msg');
 const HI={bold:'#ffc933',clean:'#47b3ff',pop:'#ac3cff'};
 const PRESETS={bold:{hi:'#ffc933',base:'#ffffff',upper:false,size:78,margin:300},clean:{hi:'#47b3ff',base:'#ffffff',upper:false,size:60,margin:220},pop:{hi:'#ac3cff',base:'#ffffff',upper:true,size:92,margin:400}};
 const fmt=t=>{t=Math.max(0,t);return Math.floor(t/60)+':'+String(Math.floor(t%60)).padStart(2,'0')+'.'+String(Math.floor(t%1*10))};
@@ -101,7 +106,7 @@ function showProg(p,m){$('#prog').hidden=false;$('#fill').style.width=p+'%';$('.
 async function poll(job,done){if(curJob!==job){paused=false;$('#pause').textContent='Pause'}curJob=job;const j=await api('/api/job/'+job);
  if(j.status==='running'){showProg(j.pct||0,(j.paused?'Paused. ':'')+j.msg);return setTimeout(()=>poll(job,done),1000)}
  $('#prog').hidden=true;if(j.status==='cancelled'){msg.textContent='Cancelled.';return}
- if(j.status==='error'){msg.textContent='Failed: '+j.msg;return}done(j.data)}
+ if(j.status==='error'){msg.textContent='Failed: '+j.msg;return}done(j.data||j.result)}
 $('#cancel').onclick=()=>{if(curJob){api('/api/cancel/'+curJob,{method:'POST'});msg.textContent='Cancelling… the current step has to finish first.'}};
 $('#pause').onclick=()=>{if(!curJob)return;paused=!paused;api('/api/'+(paused?'pause':'resume')+'/'+curJob,{method:'POST'});$('#pause').textContent=paused?'Resume':'Pause';msg.textContent=paused?'Pausing… it stops at the end of the current step.':'Resuming…'};
 async function analyze(opt){msg.textContent='Sending…';const r=await api('/api/analyze',opt);poll(r.job,d=>{live=true;load(d)})}
@@ -155,26 +160,48 @@ $('#pick').onclick=()=>$('#file').click();$('#file').onchange=e=>e.target.files[
 const dz=$('#drop');dz.ondragover=e=>{e.preventDefault();dz.classList.add('over')};dz.ondragleave=()=>dz.classList.remove('over');
 dz.ondrop=e=>{e.preventDefault();dz.classList.remove('over');e.dataTransfer.files[0]&&fromFile(e.dataTransfer.files[0])};
 $('#resume').onclick=()=>{live=true;load(resumeData);$('#resume').hidden=true};
-fetch('/api/project').then(r=>r.json()).then(j=>{if(j.data&&j.data.clips){resumeData=j.data;$('#resume').textContent='Resume last project ('+j.data.clips.length+' clips)';$('#resume').hidden=false}}).catch(()=>{});
+fetch('/api/project').then(r=>r.json()).then(j=>{const d=j.data||j.project;if(d&&d.clips){resumeData=d;$('#resume').textContent='Resume last project ('+d.clips.length+' clips)';$('#resume').hidden=false}}).catch(()=>{});
 $('#demo').onclick=()=>{const T='Nobody tells you the real secret of editing. Cut the first three seconds and your retention doubles. Why does it work? Because viewers decide fast. Stop explaining and start with the payoff. Then show the 3 steps in order.'.split(' ');
  let t=2;const ws=T.map(w=>{const s=t;t+=.32+w.length*.03;return{w,s:+s.toFixed(2),e:+(t-.05).toFixed(2)}});
  live=false;load({source:'sample.mp4',clips:[{id:1,start:ws[0].s,end:ws[ws.length-1].e,score:61.4,title:'The real secret of editing',words:ws,track:[]}]})};
 $('#browse').onclick=()=>$('#file').click();
+
 /* ===== Tabs ===== */
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('.tabs button').forEach(x=>x.classList.toggle('on',x===b));
  const m=b.dataset.t==='manual';$('#auto').hidden=m;$('#manual').hidden=!m;msg=$(m?'#mmsg':'#msg')});
+
 /* ===== Manual editor ===== */
-const M={dur:0,segs:[],mark:null,stop:null},mv=$('#mv'),tl=$('#tl');
+const M={source:'',title:'',dur:0,segs:[],mark:null,stop:null},mv=$('#mv'),tl=$('#tl');
 const mdur=()=>M.dur||(isFinite(mv.duration)?mv.duration:0);
+function saveManual(){
+ if(!M.source)return;
+ clearTimeout(mSaveT);
+ mSaveT=setTimeout(()=>fetch('/api/manual-project',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({source:M.source,title:M.title,duration:M.dur,segments:M.segs,parts:M.segs})
+ }).catch(()=>{}),500)}
+function loadManualProject(d){
+ M.source=d.source||'';
+ M.title=d.title||'Video';
+ M.dur=d.duration||0;
+ M.segs=d.segments||d.parts||[];
+ M.mark=null;
+ $('#mmark').textContent='';
+ $('#mouts').innerHTML='';
+ mv.src='/api/video?mode=manual&t='+Date.now();
+ $('#meditor').hidden=false;
+ mDraw()}
 function mUpload(f){
  if(/\.json$/i.test(f.name)){$('#mmsg').textContent='Choose a video file here. JSON files go in the Auto clips tab.';return}
  msg=$('#mmsg');msg.textContent='Uploading…';
- api('/api/upload',{method:'POST',body:f,headers:{'X-Name':encodeURIComponent(f.name)}}).then(r=>poll(r.job,d=>{
-  M.dur=(d&&d.duration)||0;M.segs=[];M.mark=null;$('#mmark').textContent='';$('#mouts').innerHTML='';
-  mv.src='/api/video?t='+Date.now();$('#meditor').hidden=false;
-  msg.textContent='Video ready. Play it, set a start, then set an end to add a part.';mDraw()}))}
-mv.onloadedmetadata=()=>{if(isFinite(mv.duration)&&mv.duration>0){M.dur=mv.duration;mDraw()}};
+ api('/api/upload?mode=manual',{method:'POST',body:f,headers:{'X-Name':encodeURIComponent(f.name)}}).then(r=>poll(r.job,d=>{
+  loadManualProject({source:(d&&d.source)||'manual',title:f.name,duration:(d&&d.duration)||0,segments:[]});
+  $('#mresume').hidden=true;
+  msg.textContent='Video ready. Play it, set a start, then set an end to add a part.';
+  saveManual()}))}
+mv.onloadedmetadata=()=>{if(isFinite(mv.duration)&&mv.duration>0){M.dur=mv.duration;mDraw();saveManual()}};
 mv.ontimeupdate=()=>{if(M.stop!=null&&mv.currentTime>=M.stop){mv.pause();M.stop=null}};
 tl.onclick=e=>{const r=tl.getBoundingClientRect(),d=mdur();if(d)mv.currentTime=Math.max(0,Math.min(d,(e.clientX-r.left)/r.width*d))};
 $('#min').onclick=()=>{M.mark=+mv.currentTime.toFixed(1);$('#mmark').textContent='Start set at '+fmt(M.mark)+'. Move to the end of the part and add it.'};
@@ -182,7 +209,7 @@ $('#madd').onclick=()=>{
  if(M.mark==null){$('#mmark').textContent='Set the start first.';return}
  const e=+mv.currentTime.toFixed(1);
  if(e<M.mark+.2){$('#mmark').textContent='The end must be after the start ('+fmt(M.mark)+').';return}
- M.segs.push({start:M.mark,end:e});M.mark=null;$('#mmark').textContent='Part added.';mDraw()};
+ M.segs.push({start:M.mark,end:e});M.mark=null;$('#mmark').textContent='Part added.';mDraw();saveManual()};
 function mDraw(){
  const d=mdur()||1;
  tl.innerHTML=M.segs.map(s=>`<i style="left:${s.start/d*100}%;width:${Math.max(.5,(s.end-s.start)/d*100)}%"></i>`).join('');
@@ -191,26 +218,35 @@ function mDraw(){
   const el=document.createElement('div');el.className='seg';
   el.innerHTML=`<b>${i+1}</b><input type="number" step=".1" min="0" class="s" value="${s.start}" aria-label="Part ${i+1} start"><span>to</span><input type="number" step=".1" min="0" class="e" value="${s.end}" aria-label="Part ${i+1} end"><span class="l"></span><button class="ghost pv">Preview</button><button class="ghost up" aria-label="Move up">↑</button><button class="ghost dn" aria-label="Move down">↓</button><button class="ghost rm">Remove</button>`;
   el.querySelector('.l').textContent=(s.end-s.start).toFixed(1)+'s';
-  el.querySelector('.s').onchange=ev=>{s.start=Math.max(0,Math.min(+ev.target.value||0,s.end-.2));mDraw()};
-  el.querySelector('.e').onchange=ev=>{const m=mdur()||1e9;s.end=Math.min(m,Math.max(+ev.target.value||0,s.start+.2));mDraw()};
+  el.querySelector('.s').onchange=ev=>{s.start=Math.max(0,Math.min(+ev.target.value||0,s.end-.2));mDraw();saveManual()};
+  el.querySelector('.e').onchange=ev=>{const m=mdur()||1e9;s.end=Math.min(m,Math.max(+ev.target.value||0,s.start+.2));mDraw();saveManual()};
   el.querySelector('.pv').onclick=()=>{mv.currentTime=s.start;M.stop=s.end;mv.play()};
-  el.querySelector('.up').onclick=()=>{if(i>0){[M.segs[i-1],M.segs[i]]=[M.segs[i],M.segs[i-1]];mDraw()}};
-  el.querySelector('.dn').onclick=()=>{if(i<M.segs.length-1){[M.segs[i+1],M.segs[i]]=[M.segs[i],M.segs[i+1]];mDraw()}};
-  el.querySelector('.rm').onclick=()=>{M.segs.splice(i,1);mDraw()};
+  el.querySelector('.up').onclick=()=>{if(i>0){[M.segs[i-1],M.segs[i]]=[M.segs[i],M.segs[i-1]];mDraw();saveManual()}};
+  el.querySelector('.dn').onclick=()=>{if(i<M.segs.length-1){[M.segs[i+1],M.segs[i]]=[M.segs[i],M.segs[i+1]];mDraw();saveManual()}};
+  el.querySelector('.rm').onclick=()=>{M.segs.splice(i,1);mDraw();saveManual()};
   L.appendChild(el)});
  const tot=M.segs.reduce((a,s)=>a+s.end-s.start,0);
  $('#mtotal').textContent=M.segs.length?M.segs.length+' part'+(M.segs.length>1?'s':'')+', '+tot.toFixed(1)+'s in total':'No parts yet.'}
 $('#mexport').onclick=async()=>{
  msg=$('#mmsg');if(!M.segs.length){msg.textContent='Add at least one part first.';return}
- const r=await api('/api/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({segments:M.segs,mode:$('#mmode').value,fit:$('#mfit').value,quality:$('#mq').value})});
+ const r=await api('/api/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source:M.source,segments:M.segs,parts:M.segs,mode:$('#mmode').value,join:$('#mmode').value==='join',fit:$('#mfit').value,quality:$('#mq').value})});
  poll(r.job,res=>{
-  msg.textContent='Exported '+res.length+' file'+(res.length>1?'s':'')+'. They are also saved in edideck-work/edits.';
-  $('#mouts').innerHTML=res.map(x=>`<div><video src="${x.video}" controls playsinline></video><a href="${x.video}" download="${x.name}">Download ${x.name}</a></div>`).join('')+(res.length>1?'<button class="ghost" id="mdl">Download all</button>':'');
-  const b=$('#mdl');if(b)b.onclick=()=>res.forEach((x,i)=>setTimeout(()=>{const a=document.createElement('a');a.href=x.video;a.download=x.name;a.click()},i*500))})};
+  const outs=Array.isArray(res)?res:(res.outputs||[]);
+  msg.textContent='Exported '+outs.length+' file'+(outs.length>1?'s':'')+'. They are also saved in edideck-work/manual/edits.';
+  $('#mouts').innerHTML=outs.map((x,idx)=>{const nm=x.name||('edit'+(idx+1)+'.mp4');return`<div><video src="${x.video}" controls playsinline></video><a href="${x.video}" download="${nm}">Download ${nm}</a></div>`}).join('')+(outs.length>1?'<button class="ghost" id="mdl">Download all</button>':'');
+  const b=$('#mdl');if(b)b.onclick=()=>outs.forEach((x,i)=>setTimeout(()=>{const a=document.createElement('a');a.href=x.video;a.download=x.name||('edit'+(i+1)+'.mp4');a.click()},i*500))})};
 $('#mbrowse').onclick=()=>$('#mfile').click();
 $('#mfile').onchange=e=>{e.target.files[0]&&mUpload(e.target.files[0]);e.target.value=''};
 const md=$('#mdrop');md.ondragover=e=>{e.preventDefault();md.classList.add('over')};md.ondragleave=()=>md.classList.remove('over');
 md.ondrop=e=>{e.preventDefault();md.classList.remove('over');e.dataTransfer.files[0]&&mUpload(e.dataTransfer.files[0])};
+fetch('/api/manual-project').then(r=>r.json()).then(j=>{
+ const d=j.data||j.project;
+ if((j.exists||d)&&d&&d.source){
+  const segs=d.segments||d.parts||[];
+  $('#mresumetxt').textContent='Saved manual project: '+(d.title||'Video')+' ('+segs.length+' part'+(segs.length===1?'':'s')+')';
+  $('#mresume').hidden=false;
+  $('#mresumebtn').onclick=()=>{loadManualProject(d);$('#mresume').hidden=true;$('#mmsg').textContent='Resumed previous manual project.'}
+ }}).catch(()=>{});
 </script>
 </body>
 </html>
