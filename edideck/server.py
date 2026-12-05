@@ -121,20 +121,57 @@ def _ffmpeg(cmd: list[str]):
         raise RuntimeError("FFmpeg error: " + (r.stderr.strip()[-400:] or "unknown error"))
 
 
-def _manual_cut(src: Path, start: float, end: float, out_path: Path, fit: str = "original", quality: str = "source"):
-    """Cut a segment in either original shape or 9:16 vertical."""
-    if hasattr(core, "edit_segment"):
-        return core.edit_segment(src, start, end, out_path, fit=fit, quality=quality)
+def _manual_cut(
+    src: Path,
+    start: float,
+    end: float,
+    out_path: Path,
+    fit: str = "original",
+    quality: str = "source",
+    words: list | None = None,
+    style: dict | str | None = None,
+):
+    """Cut a segment in original or 9:16 shape, optionally burning in karaoke captions."""
     vf = []
     if fit == "vertical":
         vf.append("crop=ih*9/16:ih")
         if quality == "fhd":
             vf.append("scale=1080:1920")
+
+    ass_path = None
+    if words and style and not (isinstance(style, dict) and style.get("off")):
+        seg_words = [
+            core.Word(w["w"], max(0.0, float(w["s"]) - start), float(w["e"]) - start)
+            for w in words
+            if float(w["e"]) > start and float(w["s"]) < end and str(w.get("w", "")).strip()
+        ]
+        if seg_words:
+            ass_path = out_path.with_suffix(".ass")
+            clip_obj = core.Clip(
+                id=1,
+                start=0.0,
+                end=max(0.1, end - start),
+                score=0.0,
+                title="",
+                words=seg_words,
+            )
+            ass_text = core.ass(clip_obj, style=style)
+            if fit != "vertical":
+                # Keep 16:9 horizontal PlayRes readable for non-vertical videos
+                ass_text = ass_text.replace("PlayResX: 1080\nPlayResY: 1920", "PlayResX: 1920\nPlayResY: 1080")
+            ass_path.write_text(ass_text, encoding="utf-8")
+            esc_ass = ass_path.resolve().as_posix().replace(":", r"\:")
+            vf.append(f"ass='{esc_ass}'")
+
     cmd = ["ffmpeg", "-y", "-v", "error", "-ss", str(start), "-to", str(end), "-i", str(src)]
     if vf:
         cmd += ["-vf", ",".join(vf)]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-c:a", "aac", "-b:a", "128k", str(out_path)]
-    _ffmpeg(cmd)
+    try:
+        _ffmpeg(cmd)
+    finally:
+        if ass_path:
+            ass_path.unlink(missing_ok=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -343,6 +380,30 @@ class Handler(BaseHTTPRequestHandler):
 
             return self._json({"job": new_job(work)})
 
+        if p == "/api/manual-transcribe":
+            wdir = work_dir("manual")
+            pf = proj_file("manual")
+            cur = json.loads(pf.read_text(encoding="utf-8")) if pf.is_file() else {}
+            src_str = body.get("source") or cur.get("source")
+            if not src_str or not Path(src_str).is_file():
+                return self._json({"error": "Upload a video first."}, 400)
+            src = Path(src_str)
+
+            def work_transcribe(job):
+                step(job, "Listening to the audio…", 15)
+                raw_words = core.transcribe(
+                    src,
+                    progress=lambda f: step(job, f"Listening to the audio… {int(f * 100)}%", 15 + f * 80),
+                )
+                words_list = [{"w": w.w, "s": round(w.s, 2), "e": round(w.e, 2)} for w in raw_words]
+                if pf.is_file():
+                    saved = json.loads(pf.read_text(encoding="utf-8"))
+                    saved["words"] = words_list
+                    pf.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+                return {"words": words_list}
+
+            return self._json({"job": new_job(work_transcribe)})
+
         if p == "/api/edit":
             wdir = work_dir("manual")
             out = wdir / "edits"
@@ -357,6 +418,8 @@ class Handler(BaseHTTPRequestHandler):
             mode = body.get("mode", "join")
             fit = body.get("fit", "original")
             quality = body.get("quality", "source")
+            words = body.get("words") or []
+            style = body.get("style")
 
             def work(job):
                 if not segs:
@@ -366,7 +429,10 @@ class Handler(BaseHTTPRequestHandler):
                     for i, pt in enumerate(segs, 1):
                         step(job, f"Cutting part {i} of {len(segs)}…", ((i - 1) / len(segs)) * 75)
                         seg_mp4 = out / f"_part{i}.mp4"
-                        _manual_cut(src, pt["start"], pt["end"], seg_mp4, fit=fit, quality=quality)
+                        _manual_cut(
+                            src, pt["start"], pt["end"], seg_mp4,
+                            fit=fit, quality=quality, words=words, style=style,
+                        )
                         parts_files.append(seg_mp4)
                     step(job, "Joining parts…", 85)
                     mp4 = out / "edited.mp4"
@@ -385,7 +451,10 @@ class Handler(BaseHTTPRequestHandler):
                     for i, pt in enumerate(segs, 1):
                         step(job, f"Exporting part {i} of {len(segs)}…", ((i - 1) / len(segs)) * 90)
                         mp4 = out / f"part{i}.mp4"
-                        _manual_cut(src, pt["start"], pt["end"], mp4, fit=fit, quality=quality)
+                        _manual_cut(
+                            src, pt["start"], pt["end"], mp4,
+                            fit=fit, quality=quality, words=words, style=style,
+                        )
                         res.append({"name": f"part{i}.mp4", "video": f"/edits/part{i}.mp4"})
                     return res
 
