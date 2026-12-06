@@ -1,4 +1,4 @@
-# Virtual environment (this is the main cause of thousands of changes)
+# Python virtual environments
 .venv/
 venv/
 env/
