@@ -14,7 +14,9 @@ import webbrowser
 
 from . import core
 
-STUDIO = Path(__file__).resolve().parent.parent / "studio" / "index.html"
+ROOT_DIR = Path(__file__).resolve().parent.parent
+REACT_DIST = ROOT_DIR / "frontend" / "dist"
+STUDIO = ROOT_DIR / "studio" / "index.html"
 WORK_ROOT = Path("edideck-work").resolve()
 JOBS: dict[str, dict] = {}
 
@@ -228,14 +230,25 @@ class Handler(BaseHTTPRequestHandler):
         p = parsed.path
 
         if p in ("/", "/index.html"):
-            if not STUDIO.is_file():
-                return self.send_error(404, "studio/index.html missing")
-            body = STUDIO.read_bytes()
+            target = (REACT_DIST / "index.html") if (REACT_DIST / "index.html").is_file() else STUDIO
+            if not target.is_file():
+                return self.send_error(404, "Studio frontend missing")
+            body = target.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
+
+        if p.startswith("/assets/") and (REACT_DIST / p.lstrip("/")).is_file():
+            asset = REACT_DIST / p.lstrip("/")
+            ctype = (
+                "application/javascript; charset=utf-8" if asset.suffix == ".js"
+                else "text/css; charset=utf-8" if asset.suffix == ".css"
+                else "image/svg+xml" if asset.suffix == ".svg"
+                else "application/octet-stream"
+            )
+            return self._file(asset, ctype)
 
         if p.startswith("/api/job/"):
             jid = p.split("/")[-1]
