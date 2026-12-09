@@ -448,7 +448,22 @@ export default function AutoClips({
 }) {
   const [url, setUrl] = useState("");
   const [clipCount, setClipCount] = useState(5);
+  const [focusPrompt, setFocusPrompt] = useState("");
+  const [llmInfo, setLlmInfo] = useState({ available: false, model: "" });
   const [shape, setShape] = useState("vertical");
+
+  useEffect(() => {
+    fetch("/api/llm-status")
+      .then((r) =>
+        (r.headers.get("content-type") || "").includes("application/json")
+          ? r.json()
+          : null,
+      )
+      .then((d) => {
+        if (d) setLlmInfo(d);
+      })
+      .catch(() => {});
+  }, []);
   const [quality, setQuality] = useState("fhd");
   const [trackFace, setTrackFace] = useState(true);
   const [statusMsg, setStatusMsg] = useState("");
@@ -470,7 +485,12 @@ export default function AutoClips({
       const res = await apiFetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: url.trim(), count: clipCount }),
+        body: JSON.stringify({
+          url: url.trim(),
+          count: clipCount,
+          prompt: focusPrompt.trim(),
+          model: llmInfo.model,
+        }),
       });
       pollJob(
         res.job,
@@ -514,10 +534,20 @@ export default function AutoClips({
     setProgress(5);
     setStatusMsg(`Uploading ${file.name}…`);
     try {
-      const res = await apiFetch(`/api/upload?mode=auto&count=${clipCount}`, {
+      const qs = new URLSearchParams({
+        count: String(clipCount),
+        prompt: focusPrompt.trim(),
+        model: llmInfo.model,
+      });
+      const res = await apiFetch(`/api/analyze?${qs.toString()}`, {
         method: "POST",
         body: file,
-        headers: { "X-Name": encodeURIComponent(file.name) },
+        headers: {
+          "X-Name": encodeURIComponent(file.name),
+          "X-N": String(clipCount),
+          "X-Prompt": encodeURIComponent(focusPrompt.trim()),
+          "X-Model": encodeURIComponent(llmInfo.model),
+        },
       });
       pollJob(
         res.job,
@@ -639,6 +669,26 @@ export default function AutoClips({
             <Eye className="h-3.5 w-3.5" />
             <span>Load Sample Clips</span>
           </button>
+        </div>
+
+        {/* AI Focus Prompt Bar (Ollama / Local LLM) */}
+        <div className="mb-4 flex flex-col gap-2 rounded-2xl border border-amber-500/25 bg-amber-500/5 p-3.5 sm:flex-row sm:items-center">
+          <div className="flex items-center gap-2 text-xs font-extrabold text-amber-700 dark:text-amber-300">
+            <Sparkles className="h-4 w-4 shrink-0" />
+            <span>AI Focus Prompt</span>
+          </div>
+          <input
+            type="text"
+            value={focusPrompt}
+            onChange={(e) => setFocusPrompt(e.target.value)}
+            placeholder="Optional: e.g. 'actionable coding tips', 'funny moments', 'strongest hooks'..."
+            className="flex-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-orange-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-white"
+          />
+          <span className="shrink-0 rounded-full border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
+            {llmInfo.available
+              ? `Ollama: ${llmInfo.model}`
+              : "Heuristic Scorer"}
+          </span>
         </div>
 
         <div className="grid gap-4 lg:grid-cols-2">

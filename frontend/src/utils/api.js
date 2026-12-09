@@ -29,14 +29,14 @@ export async function apiFetch(url, opts = {}) {
 export function pollJob(jobId, onDone, onProgress, onError) {
   const tick = async () => {
     try {
-      const j = await apiFetch(`/api/job?id=${encodeURIComponent(jobId)}`);
+      const j = await apiFetch(`/api/job/${encodeURIComponent(jobId)}`);
       if (onProgress) {
-        onProgress(j.message || "", j.progress || 0);
+        onProgress(j.msg || j.message || "", j.pct ?? j.progress ?? 0);
       }
       if (j.status === "done") {
-        if (onDone) onDone(j.result);
-      } else if (j.status === "error") {
-        if (onError) onError(j.error || "Processing failed.");
+        if (onDone) onDone(j.result ?? j.data);
+      } else if (j.status === "error" || j.status === "cancelled") {
+        if (onError) onError(j.msg || j.error || "Processing failed.");
       } else {
         setTimeout(tick, 700);
       }

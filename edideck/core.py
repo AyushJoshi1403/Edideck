@@ -147,28 +147,79 @@ def proxy(video, dest):
                    capture_output=True, check=True)
 
 
-def rerank(clips, base_url, model, key="none"):
-    """Ask any OpenAI-compatible model (e.g. a local Ollama) to rate each clip 1-10."""
+def detect_ollama(base_url="http://127.0.0.1:11434"):
+    """Return the first available local Ollama model name, or None if Ollama isn't running."""
+    try:
+        req = urllib.request.Request(base_url.rstrip("/") + "/api/tags")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            models = json.load(resp).get("models") or []
+            if models:
+                return models[0].get("name")
+    except Exception:
+        return None
+    return None
+
+
+def rerank(clips, base_url, model, key="none", focus_prompt=""):
+    """Ask any OpenAI-compatible model (e.g. local Ollama) to score relevance/hook 1-10 and title each clip."""
+    focus = (focus_prompt or "").strip()
+    focus_rule = (
+        f"The creator specifically wants clips matching this focus: '{focus}'. "
+        "Rate 1-10 how well this transcript matches that focus AND works as a standalone short video. "
+        if focus
+        else "Rate 1-10 how strong this transcript is as a standalone short video (hook, clarity, payoff). "
+    )
     for c in clips:
         text = " ".join(w["w"] for w in c.words)[:1500]
-        body = json.dumps({"model": model, "temperature": 0, "messages": [{"role": "user", "content":
-                "Rate 1-10 how strong this is as a standalone short video (hook, clarity, payoff). "
-                "Reply with only the number.\n\n" + text}]}).encode()
-        req = urllib.request.Request(base_url.rstrip("/") + "/chat/completions", body,
-                                     {"Content-Type": "application/json", "Authorization": "Bearer " + key})
+        prompt = (
+            f"{focus_rule}"
+            'Respond ONLY with valid JSON like {"score": 8.5, "title": "Short punchy hook title"}.\n\n'
+            f"Transcript:\n{text}"
+        )
+        body = json.dumps({
+            "model": model,
+            "temperature": 0.2,
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode()
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/chat/completions",
+            body,
+            {"Content-Type": "application/json", "Authorization": "Bearer " + key},
+        )
         try:
-            m = re.search(r"\d+(\.\d+)?", json.load(urllib.request.urlopen(req, timeout=120))["choices"][0]["message"]["content"])
-            if m:
-                c.score = round(float(m.group()) * 10 + c.score * 0.3, 2)
+            raw = json.load(urllib.request.urlopen(req, timeout=90))["choices"][0]["message"]["content"].strip()
+            m_json = re.search(r"\{.*\}", raw, re.S)
+            if m_json:
+                parsed = json.loads(m_json.group())
+                sc = float(parsed.get("score", 0))
+                if sc > 0:
+                    c.score = round(sc * 10 + c.score * 0.25, 2)
+                ai_title = str(parsed.get("title") or "").strip().strip('"')
+                if ai_title:
+                    c.title = ai_title[:80]
+            else:
+                m_num = re.search(r"\d+(\.\d+)?", raw)
+                if m_num:
+                    c.score = round(float(m_num.group()) * 10 + c.score * 0.25, 2)
         except Exception:
-            pass  # model unreachable: keep the rule-based score
+            pass  # model unreachable: keep the rule-based score and title
     return sorted(clips, key=lambda c: -c.score)
 
 
-def choose(words, n=5, llm=None):
+def choose(words, n=5, llm=None, focus_prompt=""):
+    if not llm:
+        env_url = os.environ.get("EDIDECK_LLM_URL")
+        if env_url:
+            llm = (env_url, os.environ.get("EDIDECK_LLM_MODEL", "llama3.2"), os.environ.get("EDIDECK_LLM_KEY", "none"))
+        else:
+            local_model = detect_ollama()
+            if local_model:
+                llm = ("http://127.0.0.1:11434/v1", local_model, "ollama")
     pool = pick(words, n * 3 if llm else n)
     if llm:
-        pool = rerank(pool, *llm)[:n]
+        base_url, model = llm[0], llm[1]
+        key = llm[2] if len(llm) > 2 else "none"
+        pool = rerank(pool, base_url, model, key=key, focus_prompt=focus_prompt)[:n]
     for i, c in enumerate(pool, 1):
         c.id = i
     return pool

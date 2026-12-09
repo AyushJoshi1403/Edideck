@@ -63,7 +63,7 @@ def new_job(fn):
     return jid
 
 
-def analyze_video(job, src: Path, n: int, title: str = ""):
+def analyze_video(job, src: Path, n: int, title: str = "", prompt: str = "", model: str = ""):
     wdir = work_dir("auto")
     step(job, "Preparing a preview…", 12)
     prev = wdir / "preview.mp4"
@@ -73,8 +73,12 @@ def analyze_video(job, src: Path, n: int, title: str = ""):
         src,
         progress=lambda f: step(job, f"Listening to the audio… {int(f * 100)}%", 25 + f * 60),
     )
-    step(job, "Finding highlights…", 88)
-    raw_clips = core.choose(words, n, llm=bool(os.environ.get("EDIDECK_LLM_URL")))
+    llm_cfg = None
+    if model:
+        base = os.environ.get("EDIDECK_LLM_URL", "http://127.0.0.1:11434/v1")
+        llm_cfg = (base, model, os.environ.get("EDIDECK_LLM_KEY", "ollama"))
+    step(job, "Ranking highlights with AI…" if (prompt or llm_cfg or core.detect_ollama()) else "Finding highlights…", 88)
+    raw_clips = core.choose(words, n, llm=llm_cfg, focus_prompt=prompt)
     step(job, "Tracking faces…", 92)
     clips = []
     for i, c in enumerate(raw_clips):
@@ -250,6 +254,12 @@ class Handler(BaseHTTPRequestHandler):
             )
             return self._file(asset, ctype)
 
+        if p == "/api/llm-status":
+            detected = core.detect_ollama()
+            env_model = os.environ.get("EDIDECK_LLM_MODEL")
+            active_model = env_model or detected or ""
+            return self._json({"available": bool(active_model), "model": active_model})
+
         if p.startswith("/api/job/"):
             jid = p.split("/")[-1]
             return self._json(JOBS.get(jid, {"status": "error", "msg": "Unknown job"}))
@@ -327,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
 
             return self._json({"job": new_job(work_manual)})
 
-        # Auto clips analyze (accepts either raw video upload or JSON {url, n})
+        # Auto clips analyze (accepts either raw video upload or JSON {url, count/n, prompt, model})
         if p == "/api/analyze":
             wdir = work_dir("auto")
             ctype = self.headers.get("Content-Type", "")
@@ -335,21 +345,26 @@ class Handler(BaseHTTPRequestHandler):
             if "application/json" in ctype:
                 body = json.loads(self.rfile.read(length) or b"{}")
                 url = (body.get("url") or "").strip()
-                n = max(1, min(15, int(body.get("n") or 5)))
+                n = max(1, min(15, int(body.get("count") or body.get("n") or 5)))
+                prompt = str(body.get("prompt") or "").strip()
+                model = str(body.get("model") or "").strip()
                 if not url:
                     return self._json({"error": "No URL"}, 400)
 
                 def work_url(job):
                     step(job, "Downloading video…", 5)
                     src = core.download(url, wdir)
-                    return analyze_video(job, src, n, url)
+                    return analyze_video(job, src, n, url, prompt=prompt, model=model)
 
                 return self._json({"job": new_job(work_url)})
             else:
-                n = max(1, min(15, int(self.headers.get("X-N", "5"))))
+                qs = parse_qs(parsed.query)
+                n = max(1, min(15, int((qs.get("count") or [self.headers.get("X-N", "5")])[0])))
+                prompt = unquote((qs.get("prompt") or [self.headers.get("X-Prompt", "")])[0]).strip()
+                model = unquote((qs.get("model") or [self.headers.get("X-Model", "")])[0]).strip()
                 raw_name = unquote(self.headers.get("X-Name", "video.mp4"))
                 src = _save_upload(self.rfile, length, wdir, raw_name)
-                return self._json({"job": new_job(lambda j: analyze_video(j, src, n, raw_name))})
+                return self._json({"job": new_job(lambda j: analyze_video(j, src, n, raw_name, prompt=prompt, model=model))})
 
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")
