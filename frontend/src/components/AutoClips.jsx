@@ -132,10 +132,11 @@ function ClipCard({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          source: clip._source,
           clips: [clip],
           shape: clip._shape || "vertical",
           quality: clip._quality || "fhd",
-          track: clip._track !== false,
+          speakerMode: clip._speakerMode || "auto",
         }),
       });
       pollJob(
@@ -177,11 +178,18 @@ function ClipCard({
             </span>
           </div>
 
-          {typeof clip.score === "number" && clip.score > 0 && (
-            <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-bold text-emerald-700 dark:text-emerald-300">
-              Score {Math.round(clip.score)}
-            </span>
-          )}
+          <div className="flex items-center gap-1.5">
+            {clip.speakers?.dual && (
+              <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-bold text-sky-700 dark:text-sky-300">
+                2 Speakers
+              </span>
+            )}
+            {typeof clip.score === "number" && clip.score > 0 && (
+              <span className="rounded-full bg-emerald-500/10 px-2.5 py-0.5 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                Score {Math.round(clip.score)}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Editable Title */}
@@ -465,7 +473,7 @@ export default function AutoClips({
       .catch(() => {});
   }, []);
   const [quality, setQuality] = useState("fhd");
-  const [trackFace, setTrackFace] = useState(true);
+  const [speakerMode, setSpeakerMode] = useState("auto");
   const [statusMsg, setStatusMsg] = useState("");
   const [progress, setProgress] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -609,10 +617,11 @@ export default function AutoClips({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          source: project?.source,
           clips: picked,
           shape,
           quality,
-          track: trackFace,
+          speakerMode,
         }),
       });
       pollJob(
@@ -813,15 +822,16 @@ export default function AutoClips({
                 <option value="source">Source Quality</option>
               </select>
 
-              <label className="flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={trackFace}
-                  onChange={(e) => setTrackFace(e.target.checked)}
-                  className="accent-orange-500"
-                />
-                <span>Active Face Tracking</span>
-              </label>
+              <select
+                value={speakerMode}
+                onChange={(e) => setSpeakerMode(e.target.value)}
+                aria-label="Speaker framing mode"
+                className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="auto">Smart Speaker Framing (Auto)</option>
+                <option value="single">Single Speaker Center</option>
+                <option value="split">Podcast Split-Screen (2 Speakers)</option>
+              </select>
             </div>
 
             <button
@@ -841,9 +851,10 @@ export default function AutoClips({
                 key={clip.id || idx}
                 clip={{
                   ...clip,
+                  _source: project?.source,
                   _shape: shape,
                   _quality: quality,
-                  _track: trackFace,
+                  _speakerMode: speakerMode,
                 }}
                 index={idx}
                 videoSrc={videoSrc}

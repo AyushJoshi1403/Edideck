@@ -272,32 +272,53 @@ def ass(words, start, end, style="bold", watermark="", group=4):
     return _head(_style("K", size, hi, base, mv) + _style("W", 44, "FFFFFF", "FFFFFF", 0, 9)) + "\n".join(rows) + "\n"
 
 
-def track(video, start, end, step=1.5):
-    """Smoothed face position over time: [[seconds from start, 0..1], ...]; [] without OpenCV/faces."""
+def track_speakers(video, start, end, step=1.5):
+    """Detect primary face trajectory plus dual-speaker left/right centers when 2+ speakers appear."""
     try:
         import cv2
     except ImportError:
-        return []
+        return {"single": [], "dual": False, "left": 0.28, "right": 0.72}
     cap = cv2.VideoCapture(str(video))
     W, H = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
     det = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    pts, t, last = [], start, None
+    pts, lefts, rights, dual_frames, total_frames, t, last = [], [], [], 0, 0, start, None
     while t < end:
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
         ok, frame = cap.read()
         if not ok:
             break
+        total_frames += 1
         found = det.detectMultiScale(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), 1.2, 5,
                                      minSize=(int(H * 0.1), int(H * 0.1)))
         if len(found):
             x, _, w, _ = max(found, key=lambda b: b[2] * b[3])
             f = (x + w / 2) / W
-            last = f if last is None else last * 0.6 + f * 0.4  # smoothing: no jitter
+            last = f if last is None else last * 0.6 + f * 0.4
+            if len(found) >= 2:
+                top2 = sorted(found, key=lambda b: b[2] * b[3], reverse=True)[:2]
+                top2.sort(key=lambda b: b[0])
+                lx = (top2[0][0] + top2[0][2] / 2) / W
+                rx = (top2[1][0] + top2[1][2] / 2) / W
+                if rx - lx >= 0.22:
+                    dual_frames += 1
+                    lefts.append(lx)
+                    rights.append(rx)
         if last is not None:
             pts.append([round(t - start, 2), round(last, 3)])
         t += step
     cap.release()
-    return pts
+    is_dual = total_frames > 0 and (dual_frames / total_frames) >= 0.35 and len(lefts) > 0
+    return {
+        "single": pts,
+        "dual": is_dual,
+        "left": round(statistics.median(lefts), 3) if lefts else 0.28,
+        "right": round(statistics.median(rights), 3) if rights else 0.72,
+    }
+
+
+def track(video, start, end, step=1.5):
+    """Backwards-compatible single-face trajectory helper."""
+    return track_speakers(video, start, end, step=step)["single"]
 
 
 def _crop_x(pts):
@@ -310,24 +331,43 @@ def _crop_x(pts):
     return f"max(0\\,min(iw-ow\\,{expr}))"
 
 
-def render(video, clip, out_dir, crf=18, style="bold", watermark="", bgm=None, thumb=True, quality="source"):
+def render(video, clip, out_dir, crf=18, style="bold", watermark="", bgm=None, thumb=True, quality="source", speaker_mode="auto"):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     n = clip["id"]
     (out / f"clip{n}.ass").write_text(ass([Word(**x) for x in clip["words"]], clip["start"], clip["end"],
                                         clip.get("style") or style, watermark), encoding="utf-8")
-    scale = ",scale=1080:1920" if quality == "fhd" else ""  # "source" keeps the original pixels
-    vf = (f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:{_crop_x(clip.get('track') or [])}:0"
-          f"{scale},ass=clip{n}.ass")
+    speakers = clip.get("speakers") or {}
+    use_split = speaker_mode == "split" or (speaker_mode == "auto" and bool(speakers.get("dual")))
     cmd = ["ffmpeg", "-y", "-ss", f"{clip['start']:.3f}", "-i", str(Path(video).resolve())]
     if bgm:
         cmd += ["-stream_loop", "-1", "-i", str(Path(bgm).resolve())]
     cmd += ["-t", f"{clip['end'] - clip['start']:.3f}"]
-    if bgm:
-        cmd += ["-filter_complex", f"[0:v]{vf}[v];[0:a]volume=1[a0];[1:a]volume=0.12[a1];"
-                "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]", "-map", "[v]", "-map", "[a]"]
+
+    if use_split:
+        lx = float(speakers.get("left", 0.28))
+        rx = float(speakers.get("right", 0.72))
+        half_crop = "crop=trunc(min(iw/2\\,ih*9/8)/2)*2:trunc(ih/2)*2"
+        fc = (
+            f"[0:v]split=2[top_in][bot_in];"
+            f"[top_in]{half_crop}:max(0\\,min(iw-ow\\,{lx}*iw-ow/2)):0,scale=1080:960[top];"
+            f"[bot_in]{half_crop}:max(0\\,min(iw-ow\\,{rx}*iw-ow/2)):0,scale=1080:960[bot];"
+            f"[top][bot]vstack=inputs=2,ass=clip{n}.ass[v]"
+        )
+        if bgm:
+            fc += ";[0:a]volume=1[a0];[1:a]volume=0.12[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]"
+            cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]"]
+        else:
+            cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
     else:
-        cmd += ["-vf", vf]
+        scale = ",scale=1080:1920" if quality == "fhd" else ""
+        vf = (f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:{_crop_x(clip.get('track') or [])}:0"
+              f"{scale},ass=clip{n}.ass")
+        if bgm:
+            cmd += ["-filter_complex", f"[0:v]{vf}[v];[0:a]volume=1[a0];[1:a]volume=0.12[a1];"
+                    "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]", "-map", "[v]", "-map", "[a]"]
+        else:
+            cmd += ["-vf", vf]
     cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", f"clip{n}.mp4"]
     r = subprocess.run(cmd, cwd=out, capture_output=True, text=True)
     if r.returncode:

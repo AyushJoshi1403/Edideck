@@ -94,7 +94,9 @@ def analyze_video(job, src: Path, n: int, title: str = "", prompt: str = "", mod
                 for w in getattr(c, "words", [])
             ],
         })
-        cd["track"] = core.track(src, cd["start"], cd["end"])
+        sp = core.track_speakers(src, cd["start"], cd["end"])
+        cd["track"] = sp["single"]
+        cd["speakers"] = sp
         clips.append(cd)
     payload = {
         "source": str(src),
@@ -390,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
             style = opts.get("style", "bold")
             wm = opts.get("watermark", "")
             bgm = Path(opts["bgm"]) if opts.get("bgm") else None
+            quality = opts.get("quality", "source")
+            speaker_mode = opts.get("speakerMode") or ("auto" if opts.get("track", True) else "single")
 
             def work(job):
                 res = []
@@ -397,7 +401,10 @@ class Handler(BaseHTTPRequestHandler):
                     cid = c.get("id", i)
                     step(job, f"Rendering clip {i} of {len(clips)}…", ((i - 1) / max(len(clips), 1)) * 95)
                     mp4 = out / f"clip{cid}.mp4"
-                    core.render(src, c, mp4, style=style, watermark=wm, bgm=bgm)
+                    core.render(
+                        src, c, out, style=style, watermark=wm, bgm=bgm,
+                        quality=quality, speaker_mode=speaker_mode,
+                    )
                     res.append({
                         "id": cid,
                         "title": c.get("title", f"Clip {cid}"),
