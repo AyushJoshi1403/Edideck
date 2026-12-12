@@ -24,3 +24,21 @@ def test_crop_expression_follows_track():
 def test_styles_change_output():
     ws = words(8)
     assert "W0" in core.ass(ws, 0, 4, "pop") and "w0" in core.ass(ws, 0, 4, "bold")
+
+
+def test_track_speakers_fallback_without_video():
+    res = core.track_speakers("nonexistent_video.mp4", 0.0, 5.0)
+    assert res["single"] == []
+    assert res["dual"] is False
+    assert res["left"] == 0.28
+    assert res["right"] == 0.72
+
+
+def test_rerank_keeps_scores_when_llm_unreachable():
+    clips = [
+        core.Clip(1, 0.0, 22.0, 42.5, "Intro hook", [{"w": "Never", "s": 0.0, "e": 0.4}]),
+        core.Clip(2, 25.0, 48.0, 55.0, "Main payoff", [{"w": "Best", "s": 25.0, "e": 25.4}]),
+    ]
+    ranked = core.rerank(clips, "http://127.0.0.1:9", "nonexistent-model", focus_prompt="coding tips")
+    assert [c.id for c in ranked] == [2, 1]
+    assert ranked[0].score == 55.0
