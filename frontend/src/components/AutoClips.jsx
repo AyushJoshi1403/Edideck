@@ -13,6 +13,50 @@ import {
 } from "lucide-react";
 import { PRESETS, fmtTime, apiFetch, pollJob } from "../utils/api";
 
+// Convert normalized source X (0..1) into exact CSS object-position X for object-cover
+function faceToObjectPos(fx, vidW, vidH, boxAR = 9 / 16) {
+  const vidAR = vidW > 0 && vidH > 0 ? vidW / vidH : 16 / 9;
+  const r = boxAR / vidAR;
+  if (r >= 1) return "50% 50%";
+  const p = (fx - r / 2) / (1 - r);
+  return `${(Math.max(0, Math.min(1, p)) * 100).toFixed(1)}% 50%`;
+}
+
+// Mirror core._panel_crop() in CSS so split-screen panels stay 9:8, undistorted, and seam-free
+function panelStyle(W, H, fx, fy, xLo, xHi) {
+  const srcW = W > 0 ? W : 1920;
+  const srcH = H > 0 ? H : 1080;
+  const availW = Math.max(2, xHi - xLo);
+  const targetW = Math.min(
+    availW,
+    Math.floor(srcW * 0.45),
+    Math.floor((srcH * 9) / 8),
+  );
+  let cw = Math.max(2, Math.floor(targetW / 2) * 2);
+  let ch = Math.max(
+    2,
+    Math.floor(Math.min(srcH, Math.round((cw * 8) / 9)) / 2) * 2,
+  );
+  if (ch >= srcH) {
+    ch = Math.max(2, Math.floor(srcH / 2) * 2);
+    cw = Math.max(
+      2,
+      Math.floor(Math.min(availW, Math.round((ch * 9) / 8)) / 2) * 2,
+    );
+  }
+  const x = Math.max(xLo, Math.min(xHi - cw, Math.round(fx * srcW - cw / 2)));
+  const y = Math.max(0, Math.min(srcH - ch, Math.round(fy * srcH - ch * 0.42)));
+  return {
+    position: "absolute",
+    maxWidth: "none",
+    maxHeight: "none",
+    width: `${(srcW / cw) * 100}%`,
+    height: `${(srcH / ch) * 100}%`,
+    left: `${-(x / cw) * 100}%`,
+    top: `${-(y / ch) * 100}%`,
+  };
+}
+
 function ClipCard({
   clip,
   index,
@@ -22,24 +66,63 @@ function ClipCard({
   onRenderedUpdate,
 }) {
   const videoRef = useRef(null);
+  const botVideoRef = useRef(null);
   const [playing, setPlaying] = useState(false);
   const [curTime, setCurTime] = useState(clip.start);
   const [rendering, setRendering] = useState(false);
+  const [vidSize, setVidSize] = useState({ w: 1280, h: 720 });
 
   const style = clip.style || { ...PRESETS.bold, preset: "bold" };
   const marginPct = ((style.margin || 300) / 1920) * 100;
+  const isRendered = Boolean(clip.renderedVideo);
+  const speakerMode = clip._speakerMode || "auto";
+  const useSplitPreview =
+    !isSample &&
+    !isRendered &&
+    (speakerMode === "split" ||
+      (speakerMode === "auto" && Boolean(clip.speakers?.dual)));
 
   useEffect(() => {
     const v = videoRef.current;
-    if (!v || isSample) return;
-    const onLoaded = () => {
-      if (v.currentTime < clip.start || v.currentTime > clip.end) {
-        v.currentTime = clip.start;
-      }
-    };
-    v.addEventListener("loadedmetadata", onLoaded);
-    return () => v.removeEventListener("loadedmetadata", onLoaded);
-  }, [clip.start, clip.end, isSample]);
+    if (!v || isSample || isRendered) return;
+    if (v.currentTime < clip.start || v.currentTime > clip.end) {
+      v.currentTime = clip.start;
+    }
+  }, [clip.start, clip.end, isSample, isRendered]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    const bv = botVideoRef.current;
+    if (!useSplitPreview || !v || !bv) return;
+    bv.currentTime = v.currentTime;
+    if (!v.paused) {
+      bv.play().catch(() => {});
+    }
+  }, [useSplitPreview]);
+
+  const handleMainLoaded = (e) => {
+    const v = e.currentTarget;
+    if (v.videoWidth > 0 && v.videoHeight > 0) {
+      setVidSize({ w: v.videoWidth, h: v.videoHeight });
+    }
+    if (
+      !isRendered &&
+      (v.currentTime < clip.start || v.currentTime > clip.end)
+    ) {
+      v.currentTime = clip.start;
+    }
+  };
+
+  const handleBotLoaded = (e) => {
+    const bv = e.currentTarget;
+    const main = videoRef.current;
+    if (main) {
+      bv.currentTime = main.currentTime;
+      if (!main.paused) bv.play().catch(() => {});
+    } else {
+      bv.currentTime = clip.start;
+    }
+  };
 
   // Sample mode simulated clock
   useEffect(() => {
@@ -59,36 +142,72 @@ function ClipCard({
       return;
     }
     const v = videoRef.current;
+    const bv = botVideoRef.current;
     if (!v) return;
     if (v.paused) {
-      if (v.currentTime < clip.start || v.currentTime >= clip.end - 0.1) {
+      if (
+        !isRendered &&
+        (v.currentTime < clip.start || v.currentTime >= clip.end - 0.1)
+      ) {
         v.currentTime = clip.start;
       }
+      if (bv) bv.currentTime = v.currentTime;
       v.play();
+      if (bv) bv.play().catch(() => {});
       setPlaying(true);
     } else {
       v.pause();
+      if (bv) bv.pause();
       setPlaying(false);
     }
   };
 
   const handleTimeUpdate = () => {
     const v = videoRef.current;
+    const bv = botVideoRef.current;
     if (!v) return;
     setCurTime(v.currentTime);
-    if (v.currentTime >= clip.end) {
+    if (bv && Math.abs(bv.currentTime - v.currentTime) > 0.15) {
+      bv.currentTime = v.currentTime;
+    }
+    if (!isRendered && v.currentTime >= clip.end) {
       v.pause();
       v.currentTime = clip.start;
+      if (bv) {
+        bv.pause();
+        bv.currentTime = clip.start;
+      }
       setPlaying(false);
     }
   };
 
-  // Find active face X offset (0..1)
+  // Find active face X offset (0..1) from clip.track [[relSec, x], ...], snapping on cuts
   const activeFaceX = () => {
+    const rel = Math.max(0, curTime - clip.start);
+    const pts = clip.track || [];
+    if (pts.length) {
+      let prev = pts[0];
+      for (let i = 1; i < pts.length; i++) {
+        const cur = pts[i];
+        if (cur[0] > rel) {
+          if (Math.abs(cur[1] - prev[1]) > 0.18) return prev[1];
+          const span = Math.max(0.01, cur[0] - prev[0]);
+          const frac = Math.max(0, Math.min(1, (rel - prev[0]) / span));
+          return prev[1] + (cur[1] - prev[1]) * frac;
+        }
+        prev = cur;
+      }
+      return prev[1];
+    }
     const faces = clip.faces || [];
-    if (!faces.length) return 0.5;
-    const f = faces.find((item) => curTime >= item.t) || faces[0];
-    return typeof f.x === "number" ? f.x : 0.5;
+    if (faces.length) {
+      let best = faces[0];
+      for (const item of faces) {
+        if (typeof item.t === "number" && item.t <= rel) best = item;
+      }
+      return typeof best.x === "number" ? best.x : 0.5;
+    }
+    return 0.5;
   };
 
   // Render active 4-word karaoke group
@@ -215,15 +334,73 @@ function ClipCard({
                 Press Play below to preview live karaoke captions
               </p>
             </div>
+          ) : useSplitPreview ? (
+            (() => {
+              const sp = clip.speakers || {};
+              const sx =
+                sp.seam != null
+                  ? Math.round(Number(sp.seam) * vidSize.w)
+                  : null;
+              const topCss = panelStyle(
+                vidSize.w,
+                vidSize.h,
+                sp.left ?? 0.25,
+                sp.left_y ?? 0.38,
+                0,
+                sx !== null ? Math.max(2, sx - 4) : vidSize.w,
+              );
+              const botCss = panelStyle(
+                vidSize.w,
+                vidSize.h,
+                sp.right ?? 0.75,
+                sp.right_y ?? 0.38,
+                sx !== null ? Math.min(vidSize.w - 2, sx + 4) : 0,
+                vidSize.w,
+              );
+              return (
+                <div className="flex h-full w-full flex-col">
+                  <div className="relative h-1/2 w-full overflow-hidden border-b border-black/80">
+                    <video
+                      ref={videoRef}
+                      src={videoSrc}
+                      playsInline
+                      onLoadedMetadata={handleMainLoaded}
+                      onTimeUpdate={handleTimeUpdate}
+                      onPause={() => {
+                        setPlaying(false);
+                        botVideoRef.current?.pause();
+                      }}
+                      style={topCss}
+                    />
+                  </div>
+                  <div className="relative h-1/2 w-full overflow-hidden">
+                    <video
+                      ref={botVideoRef}
+                      src={videoSrc}
+                      muted
+                      playsInline
+                      onLoadedMetadata={handleBotLoaded}
+                      style={botCss}
+                    />
+                  </div>
+                </div>
+              );
+            })()
           ) : (
             <video
               ref={videoRef}
               src={clip.renderedVideo || videoSrc}
               playsInline
+              onLoadedMetadata={handleMainLoaded}
               onTimeUpdate={handleTimeUpdate}
-              onPause={() => setPlaying(false)}
+              onPause={() => {
+                setPlaying(false);
+                botVideoRef.current?.pause();
+              }}
               style={{
-                objectPosition: `${Math.round(activeFaceX() * 100)}% 50%`,
+                objectPosition: isRendered
+                  ? "50% 50%"
+                  : faceToObjectPos(activeFaceX(), vidSize.w, vidSize.h),
               }}
               className="h-full w-full object-cover"
             />
