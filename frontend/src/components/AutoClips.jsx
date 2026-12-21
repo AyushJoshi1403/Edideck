@@ -75,12 +75,21 @@ function ClipCard({
   const style = clip.style || { ...PRESETS.bold, preset: "bold" };
   const marginPct = ((style.margin || 300) / 1920) * 100;
   const isRendered = Boolean(clip.renderedVideo);
+  const relTime = Math.max(0, curTime - clip.start);
+  const shots = clip.speakers?.shots || [];
+  const activeShot = shots.length
+    ? shots.find((s) => relTime >= s.start && relTime < s.end) ||
+      shots[shots.length - 1]
+    : null;
   const speakerMode = clip._speakerMode || "auto";
   const useSplitPreview =
     !isSample &&
     !isRendered &&
     (speakerMode === "split" ||
-      (speakerMode === "auto" && Boolean(clip.speakers?.dual)));
+      (speakerMode === "auto" &&
+        (activeShot
+          ? activeShot.mode === "split"
+          : Boolean(clip.speakers?.dual))));
 
   useEffect(() => {
     const v = videoRef.current;
@@ -93,8 +102,14 @@ function ClipCard({
   useEffect(() => {
     const v = videoRef.current;
     const bv = botVideoRef.current;
-    if (!useSplitPreview || !v || !bv) return;
-    bv.currentTime = v.currentTime;
+    if (!v || !bv) return;
+    if (!useSplitPreview) {
+      bv.pause();
+      return;
+    }
+    if (Math.abs(bv.currentTime - v.currentTime) > 0.08) {
+      bv.currentTime = v.currentTime;
+    }
     if (!v.paused) {
       bv.play().catch(() => {});
     }
@@ -118,7 +133,7 @@ function ClipCard({
     const main = videoRef.current;
     if (main) {
       bv.currentTime = main.currentTime;
-      if (!main.paused) bv.play().catch(() => {});
+      if (useSplitPreview && !main.paused) bv.play().catch(() => {});
     } else {
       bv.currentTime = clip.start;
     }
@@ -151,9 +166,9 @@ function ClipCard({
       ) {
         v.currentTime = clip.start;
       }
-      if (bv) bv.currentTime = v.currentTime;
+      if (bv && useSplitPreview) bv.currentTime = v.currentTime;
       v.play();
-      if (bv) bv.play().catch(() => {});
+      if (bv && useSplitPreview) bv.play().catch(() => {});
       setPlaying(true);
     } else {
       v.pause();
@@ -167,7 +182,11 @@ function ClipCard({
     const bv = botVideoRef.current;
     if (!v) return;
     setCurTime(v.currentTime);
-    if (bv && Math.abs(bv.currentTime - v.currentTime) > 0.15) {
+    if (
+      bv &&
+      useSplitPreview &&
+      Math.abs(bv.currentTime - v.currentTime) > 0.15
+    ) {
       bv.currentTime = v.currentTime;
     }
     if (!isRendered && v.currentTime >= clip.end) {
@@ -181,10 +200,13 @@ function ClipCard({
     }
   };
 
-  // Find active face X offset (0..1) from clip.track [[relSec, x], ...], snapping on cuts
+  // Find active face X offset (0..1) from activeShot.track or clip.track [[relSec, x], ...], snapping on cuts
   const activeFaceX = () => {
     const rel = Math.max(0, curTime - clip.start);
-    const pts = clip.track || [];
+    const pts =
+      activeShot?.mode === "single" && activeShot.track?.length
+        ? activeShot.track
+        : clip.track || [];
     if (pts.length) {
       let prev = pts[0];
       for (let i = 1; i < pts.length; i++) {
@@ -300,7 +322,9 @@ function ClipCard({
           <div className="flex items-center gap-1.5">
             {clip.speakers?.dual && (
               <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[11px] font-bold text-sky-700 dark:text-sky-300">
-                2 Speakers
+                {(clip.speakers?.shots || []).some((s) => s.mode === "single")
+                  ? "Auto Split"
+                  : "2 Speakers"}
               </span>
             )}
             {typeof clip.score === "number" && clip.score > 0 && (
@@ -334,9 +358,10 @@ function ClipCard({
                 Press Play below to preview live karaoke captions
               </p>
             </div>
-          ) : useSplitPreview ? (
+          ) : (
             (() => {
-              const sp = clip.speakers || {};
+              const sp =
+                activeShot?.mode === "split" ? activeShot : clip.speakers || {};
               const sx =
                 sp.seam != null
                   ? Math.round(Number(sp.seam) * vidSize.w)
@@ -357,12 +382,23 @@ function ClipCard({
                 sx !== null ? Math.min(vidSize.w - 2, sx + 4) : 0,
                 vidSize.w,
               );
+              const singleCss = {
+                objectPosition: isRendered
+                  ? "50% 50%"
+                  : faceToObjectPos(activeFaceX(), vidSize.w, vidSize.h),
+              };
               return (
                 <div className="flex h-full w-full flex-col">
-                  <div className="relative h-1/2 w-full overflow-hidden border-b border-black/80">
+                  <div
+                    className={
+                      useSplitPreview
+                        ? "relative h-1/2 w-full overflow-hidden border-b border-black/80"
+                        : "relative h-full w-full overflow-hidden"
+                    }
+                  >
                     <video
                       ref={videoRef}
-                      src={videoSrc}
+                      src={clip.renderedVideo || videoSrc}
                       playsInline
                       onLoadedMetadata={handleMainLoaded}
                       onTimeUpdate={handleTimeUpdate}
@@ -370,40 +406,33 @@ function ClipCard({
                         setPlaying(false);
                         botVideoRef.current?.pause();
                       }}
-                      style={topCss}
+                      style={useSplitPreview ? topCss : singleCss}
+                      className={
+                        useSplitPreview ? "" : "h-full w-full object-cover"
+                      }
                     />
                   </div>
-                  <div className="relative h-1/2 w-full overflow-hidden">
-                    <video
-                      ref={botVideoRef}
-                      src={videoSrc}
-                      muted
-                      playsInline
-                      onLoadedMetadata={handleBotLoaded}
-                      style={botCss}
-                    />
-                  </div>
+                  {!isRendered && (
+                    <div
+                      className={
+                        useSplitPreview
+                          ? "relative h-1/2 w-full overflow-hidden"
+                          : "hidden"
+                      }
+                    >
+                      <video
+                        ref={botVideoRef}
+                        src={videoSrc}
+                        muted
+                        playsInline
+                        onLoadedMetadata={handleBotLoaded}
+                        style={botCss}
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })()
-          ) : (
-            <video
-              ref={videoRef}
-              src={clip.renderedVideo || videoSrc}
-              playsInline
-              onLoadedMetadata={handleMainLoaded}
-              onTimeUpdate={handleTimeUpdate}
-              onPause={() => {
-                setPlaying(false);
-                botVideoRef.current?.pause();
-              }}
-              style={{
-                objectPosition: isRendered
-                  ? "50% 50%"
-                  : faceToObjectPos(activeFaceX(), vidSize.w, vidSize.h),
-              }}
-              className="h-full w-full object-cover"
-            />
           )}
 
           {/* Live Karaoke Overlay (shown when not viewing already-burned render) */}

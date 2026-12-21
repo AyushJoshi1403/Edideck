@@ -293,7 +293,7 @@ def _dedupe_boxes(boxes, iou_thresh=0.35):
     return kept
 
 
-def _detect_split_seam(gray):
+def _detect_split_seam(gray, face_boxes=None):
     """Return normalized x (0..1) of a hard vertical center split line, or None."""
     import numpy as np
     H, W = gray.shape[:2]
@@ -308,11 +308,15 @@ def _detect_split_seam(gray):
     if len(mid_slice) == 0:
         return None
     peak_idx = mid_lo + int(np.argmax(mid_slice))
+    seam_px = lo + peak_idx + 1
+    # Reject background vertical edges that cut through a detected face
+    if face_boxes and any(bx + 0.20 * bw < seam_px < bx + 0.80 * bw for (bx, _, bw, _) in face_boxes):
+        return None
     peak_val = float(col_mean[peak_idx])
     med_val = float(np.median(col_mean)) + 1e-3
-    row_hit_frac = float((diff[:, peak_idx] > 10.0).mean())
-    if peak_val >= 14.0 and peak_val >= med_val * 3.0 and row_hit_frac >= 0.72:
-        return round((lo + peak_idx + 1) / W, 4)
+    row_hit_frac = float((diff[:, peak_idx] > 8.0).mean())
+    if peak_val >= 12.0 and peak_val >= med_val * 3.0 and row_hit_frac >= 0.70:
+        return round(seam_px / W, 4)
     return None
 
 
@@ -329,6 +333,53 @@ def _simplify_track(pts, min_delta=0.025, max_pts=24):
         step = (len(out) - 1) / (max_pts - 1)
         out = [out[round(i * step)] for i in range(max_pts)]
     return out
+
+
+def _build_track(samples, jump_thresh=0.18, max_pts=16):
+    """Build a smoothed, cut-snapping face X trajectory from frame samples."""
+    pts, last = [], None
+    for s in samples:
+        if s["faces"]:
+            fx, _, _ = max(s["faces"], key=lambda f: f[2])
+            last = fx if (last is None or abs(fx - last) > jump_thresh) else (last * 0.65 + fx * 0.35)
+        if last is not None:
+            pts.append([round(s["t"], 3), round(last, 3)])
+    return _simplify_track(pts, max_pts=max_pts)
+
+
+def _split_metrics(samples):
+    """Compute seam and left/right speaker centers strictly from split-shot samples."""
+    split_only = [s for s in samples if s["raw_mode"] == "split"] or samples
+    seams = [s["seam"] for s in split_only if s["seam"] is not None]
+    seam_x = round(statistics.median(seams), 4) if seams else None
+    ref = seam_x if seam_x is not None else 0.5
+    faces = [f for s in split_only for f in s["faces"]]
+    lefts = [(x, y) for (x, y, _) in faces if x < ref]
+    rights = [(x, y) for (x, y, _) in faces if x > ref]
+    return {
+        "seam": seam_x,
+        "left": round(statistics.median(p[0] for p in lefts), 3) if lefts else 0.25,
+        "right": round(statistics.median(p[0] for p in rights), 3) if rights else 0.75,
+        "left_y": round(statistics.median(p[1] for p in lefts), 3) if lefts else 0.38,
+        "right_y": round(statistics.median(p[1] for p in rights), 3) if rights else 0.38,
+    }
+
+
+def _refine_cut(cap, t_lo, t_hi, lo_has_seam, iters=4):
+    """Binary-search the exact split-seam camera cut timestamp (no Haar needed)."""
+    import cv2
+    for _ in range(iters):
+        mid = (t_lo + t_hi) / 2.0
+        cap.set(cv2.CAP_PROP_POS_MSEC, mid * 1000)
+        ok, frame = cap.read()
+        if not ok:
+            break
+        mid_has_seam = _detect_split_seam(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)) is not None
+        if mid_has_seam == lo_has_seam:
+            t_lo = mid
+        else:
+            t_hi = mid
+    return round((t_lo + t_hi) / 2.0, 3)
 
 
 def _video_size(video):
@@ -357,15 +408,15 @@ def _panel_crop(W, H, fx, fy, x_lo, x_hi):
     return f"crop={cw}:{ch}:{x}:{y}"
 
 
-def track_speakers(video, start, end, step=0.6):
-    """Track primary speaker (frontal + 3/4 profile) and detect dual-speaker / side-by-side shots."""
+def track_speakers(video, start, end, step=0.5):
+    """Track speaker trajectories and build per-shot single/split layout segments."""
     fallback = {
         "single": [], "dual": False, "seam": None,
         "left": 0.28, "right": 0.72, "left_y": 0.38, "right_y": 0.38,
+        "shots": [],
     }
     try:
         import cv2
-        import numpy as np
     except ImportError:
         return fallback
 
@@ -373,36 +424,28 @@ def track_speakers(video, start, end, step=0.6):
     if not cap.isOpened():
         return fallback
 
-    W, H = cap.get(cv2.CAP_PROP_FRAME_WIDTH), cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
+    W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if W <= 0 or H <= 0:
         cap.release()
         return fallback
 
     cascades = []
-    for name in (
-        "haarcascade_frontalface_default.xml",
-        "haarcascade_frontalface_alt2.xml",
-    ):
+    for name in ("haarcascade_frontalface_default.xml", "haarcascade_frontalface_alt2.xml"):
         c = cv2.CascadeClassifier(cv2.data.haarcascades + name)
         if not c.empty():
             cascades.append(c)
     prof = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_profileface.xml")
     min_sz = (max(24, int(H * 0.08)), max(24, int(H * 0.08)))
 
-    pts, all_faces, seam_vals = [], [], []
-    dual_frames, total_frames, t, last = 0, 0, start, None
-
+    clip_dur = max(0.1, round(end - start, 3))
+    samples, t = [], start
     while t < end:
         cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
         ok, frame = cap.read()
         if not ok:
             break
-        total_frames += 1
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-        seam = _detect_split_seam(gray)
-        if seam is not None:
-            seam_vals.append(seam)
 
         raw_boxes = []
         for det in cascades:
@@ -416,50 +459,117 @@ def track_speakers(video, start, end, step=0.6):
                 raw_boxes.append((W - (fx + fw), fy, fw, fh))
 
         found = _dedupe_boxes(raw_boxes)
-        for (bx, by, bw, bh) in found:
-            all_faces.append(((bx + bw / 2) / W, (by + bh / 2) / H, bw * bh))
+        seam = _detect_split_seam(gray, found)
+        faces_norm = [((bx + bw / 2) / W, (by + bh / 2) / H, bw * bh) for (bx, by, bw, bh) in found]
 
-        if found:
-            bx, _, bw, _ = max(found, key=lambda b: b[2] * b[3])
-            f = (bx + bw / 2) / W
-            # Snap on camera cuts (>0.18 shift) instead of panning across empty space or a seam
-            last = f if (last is None or abs(f - last) > 0.18) else (last * 0.65 + f * 0.35)
-            if len(found) >= 2:
-                top2 = sorted(found, key=lambda b: b[2] * b[3], reverse=True)[:2]
-                top2.sort(key=lambda b: b[0])
-                lx = (top2[0][0] + top2[0][2] / 2) / W
-                rx = (top2[1][0] + top2[1][2] / 2) / W
-                if rx - lx >= 0.22:
-                    dual_frames += 1
+        two_faces = False
+        if len(found) >= 2:
+            top2 = sorted(found, key=lambda b: b[2] * b[3], reverse=True)[:2]
+            top2.sort(key=lambda b: b[0])
+            lx = (top2[0][0] + top2[0][2] / 2) / W
+            rx = (top2[1][0] + top2[1][2] / 2) / W
+            a1, a2 = top2[0][2] * top2[0][3], top2[1][2] * top2[1][3]
+            two_faces = (rx - lx >= 0.25) and (min(a1, a2) / max(a1, a2, 1) >= 0.35)
 
-        if last is not None:
-            pts.append([round(t - start, 2), round(last, 3)])
+        mode = "split" if (seam is not None or two_faces) else "single"
+        samples.append({
+            "t": round(t - start, 3),
+            "mode": mode,
+            "raw_mode": mode,
+            "seam": seam,
+            "faces": faces_norm,
+        })
         t += step
 
-    cap.release()
-    if total_frames == 0:
+    if not samples:
+        cap.release()
         return fallback
 
-    has_seam = (len(seam_vals) / total_frames) >= 0.30
-    seam_x = round(statistics.median(seam_vals), 4) if has_seam else None
-    is_dual = has_seam or (dual_frames / total_frames) >= 0.25
+    # Kill isolated 1-sample mode blips
+    if len(samples) >= 3:
+        raw_modes = [s["mode"] for s in samples]
+        for i in range(1, len(raw_modes) - 1):
+            if raw_modes[i - 1] == raw_modes[i + 1] and raw_modes[i] != raw_modes[i - 1]:
+                samples[i]["mode"] = raw_modes[i - 1]
 
-    split_ref = seam_x if seam_x is not None else 0.5
-    lefts = [(x, y) for (x, y, _) in all_faces if x < split_ref]
-    rights = [(x, y) for (x, y, _) in all_faces if x > split_ref]
+    # Group contiguous same-mode samples
+    groups = []
+    for s in samples:
+        if groups and groups[-1]["mode"] == s["mode"]:
+            groups[-1]["samples"].append(s)
+        else:
+            groups.append({"mode": s["mode"], "samples": [s]})
 
+    def _merge_adjacent(gs):
+        out = []
+        for g in gs:
+            if out and out[-1]["mode"] == g["mode"]:
+                out[-1]["samples"].extend(g["samples"])
+            else:
+                out.append({"mode": g["mode"], "samples": list(g["samples"])})
+        return out
+
+    def _shot_bounds(gs):
+        cuts = [0.0]
+        for a, b in zip(gs, gs[1:]):
+            cuts.append((a["samples"][-1]["t"] + b["samples"][0]["t"]) / 2.0)
+        cuts.append(clip_dur)
+        return cuts
+
+    # Merge shots shorter than 1.2s (or keep total shots <= 12)
+    while len(groups) > 1:
+        bounds = _shot_bounds(groups)
+        durs = [bounds[i + 1] - bounds[i] for i in range(len(groups))]
+        min_i = min(range(len(durs)), key=lambda i: durs[i])
+        if durs[min_i] >= 1.2 and len(groups) <= 12:
+            break
+        if min_i == 0:
+            groups[1]["samples"] = groups[0]["samples"] + groups[1]["samples"]
+            groups.pop(0)
+        elif min_i == len(groups) - 1:
+            groups[-2]["samples"].extend(groups[-1]["samples"])
+            groups.pop()
+        else:
+            target = min_i - 1 if durs[min_i - 1] >= durs[min_i + 1] else min_i + 1
+            if target < min_i:
+                groups[target]["samples"].extend(groups[min_i]["samples"])
+            else:
+                groups[target]["samples"] = groups[min_i]["samples"] + groups[target]["samples"]
+            groups.pop(min_i)
+        groups = _merge_adjacent(groups)
+
+    # Snap boundaries between seam and non-seam shots to the exact camera cut frame
+    bounds = [0.0]
+    for a, b in zip(groups, groups[1:]):
+        sa, sb = a["samples"][-1], b["samples"][0]
+        if (sa["seam"] is not None) != (sb["seam"] is not None):
+            cut_rel = _refine_cut(cap, start + sa["t"], start + sb["t"], sa["seam"] is not None) - start
+            cut_rel = max(bounds[-1] + 0.1, min(clip_dur - 0.1, cut_rel))
+            bounds.append(round(cut_rel, 3))
+        else:
+            bounds.append(round((sa["t"] + sb["t"]) / 2.0, 3))
+    bounds.append(clip_dur)
+    cap.release()
+
+    shots = []
+    for i, g in enumerate(groups):
+        s_start, s_end = round(bounds[i], 3), round(bounds[i + 1], 3)
+        if g["mode"] == "split":
+            shots.append({"start": s_start, "end": s_end, "mode": "split", **_split_metrics(g["samples"])})
+        else:
+            shots.append({"start": s_start, "end": s_end, "mode": "single", "track": _build_track(g["samples"])})
+
+    split_samples = [s for s in samples if s["raw_mode"] == "split"]
+    global_split = _split_metrics(split_samples if split_samples else samples)
     return {
-        "single": _simplify_track(pts),
-        "dual": is_dual,
-        "seam": seam_x,
-        "left": round(statistics.median(p[0] for p in lefts), 3) if lefts else 0.25,
-        "right": round(statistics.median(p[0] for p in rights), 3) if rights else 0.75,
-        "left_y": round(statistics.median(p[1] for p in lefts), 3) if lefts else 0.38,
-        "right_y": round(statistics.median(p[1] for p in rights), 3) if rights else 0.38,
+        "single": _build_track(samples, max_pts=24),
+        "dual": any(sh["mode"] == "split" for sh in shots),
+        **global_split,
+        "shots": shots,
     }
 
 
-def track(video, start, end, step=0.6):
+def track(video, start, end, step=0.5):
     """Backwards-compatible single-face trajectory helper."""
     return track_speakers(video, start, end, step=step)["single"]
 
@@ -474,7 +584,33 @@ def _crop_x(pts, jump_thresh=0.18):
             expr = f"if(lt(t\\,{t1})\\,{f0}*iw-ow/2\\,{expr})"
         else:
             expr = f"if(lt(t\\,{t1})\\,({f0}+({f1}-{f0})*(t-{t0})/{max(0.01, t1 - t0)})*iw-ow/2\\,{expr})"
+    if pts[0][0] > 0:
+        expr = f"if(lt(t\\,{pts[0][0]})\\,{pts[0][1]}*iw-ow/2\\,{expr})"
     return f"max(0\\,min(iw-ow\\,{expr}))"
+
+
+def _split_filter(W, H, lx, ly, rx, ry, seam, in_tag, a_tag, b_tag, t_tag, b_out, out_tag, suffix=""):
+    """Build an undistorted 1080x1920 top/bottom split filter segment."""
+    if W > 0 and H > 0:
+        if seam is not None:
+            sx = int(round(float(seam) * W))
+            left_crop = _panel_crop(W, H, lx, ly, 0, max(2, sx - 4))
+            right_crop = _panel_crop(W, H, rx, ry, min(W - 2, sx + 4), W)
+        else:
+            left_crop = _panel_crop(W, H, lx, ly, 0, W)
+            right_crop = _panel_crop(W, H, rx, ry, 0, W)
+        return (
+            f"{in_tag}split=2{a_tag}{b_tag};"
+            f"{a_tag}{left_crop},scale=1080:960,setsar=1{t_tag};"
+            f"{b_tag}{right_crop},scale=1080:960,setsar=1{b_out};"
+            f"{t_tag}{b_out}vstack=inputs=2,setsar=1{suffix}{out_tag}"
+        )
+    return (
+        f"{in_tag}split=2{a_tag}{b_tag};"
+        f"{a_tag}scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1{t_tag};"
+        f"{b_tag}scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960,setsar=1{b_out};"
+        f"{t_tag}{b_out}vstack=inputs=2,setsar=1{suffix}{out_tag}"
+    )
 
 
 def render(video, clip, out_dir, crf=18, style="bold", watermark="", bgm=None, thumb=True, quality="source", speaker_mode="auto"):
@@ -486,55 +622,87 @@ def render(video, clip, out_dir, crf=18, style="bold", watermark="", bgm=None, t
             clip.get("style") or style, watermark),
         encoding="utf-8",
     )
+    clip_start = float(clip["start"])
+    clip_dur = max(0.1, float(clip["end"]) - clip_start)
     speakers = clip.get("speakers") or {}
-    use_split = speaker_mode == "split" or (speaker_mode == "auto" and bool(speakers.get("dual")))
-    cmd = ["ffmpeg", "-y", "-ss", f"{clip['start']:.3f}", "-i", str(Path(video).resolve())]
-    if bgm:
-        cmd += ["-stream_loop", "-1", "-i", str(Path(bgm).resolve())]
-    cmd += ["-t", f"{clip['end'] - clip['start']:.3f}"]
+    shots = [sh for sh in (speakers.get("shots") or []) if float(sh.get("end", 0)) - float(sh.get("start", 0)) > 0.05]
+    has_mixed_shots = (
+        speaker_mode == "auto"
+        and any(sh.get("mode") == "split" for sh in shots)
+        and any(sh.get("mode") == "single" for sh in shots)
+    )
+    video_path = str(Path(video).resolve())
 
-    if use_split:
-        lx = float(speakers.get("left", 0.25))
-        rx = float(speakers.get("right", 0.75))
-        ly = float(speakers.get("left_y", 0.38))
-        ry = float(speakers.get("right_y", 0.38))
-        seam = speakers.get("seam")
+    if has_mixed_shots:
         W, H = _video_size(video)
-        if W > 0 and H > 0:
-            if seam is not None:
-                sx = int(round(float(seam) * W))
-                left_crop = _panel_crop(W, H, lx, ly, 0, max(2, sx - 4))
-                right_crop = _panel_crop(W, H, rx, ry, min(W - 2, sx + 4), W)
+        cmd = ["ffmpeg", "-y"]
+        fc_parts = []
+        v_labels = []
+        for i, sh in enumerate(shots):
+            s0 = float(sh["start"])
+            dur = float(sh["end"]) - s0
+            cmd += ["-ss", f"{clip_start + s0:.3f}", "-t", f"{dur:.3f}", "-i", video_path]
+            if sh.get("mode") == "split":
+                fc_parts.append(_split_filter(
+                    W, H,
+                    float(sh.get("left", 0.25)), float(sh.get("left_y", 0.38)),
+                    float(sh.get("right", 0.75)), float(sh.get("right_y", 0.38)),
+                    sh.get("seam"),
+                    f"[{i}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,",
+                    f"[s{i}a]", f"[s{i}b]", f"[t{i}]", f"[b{i}]", f"[v{i}]",
+                ))
             else:
-                left_crop = _panel_crop(W, H, lx, ly, 0, W)
-                right_crop = _panel_crop(W, H, rx, ry, 0, W)
-            fc = (
-                f"[0:v]split=2[top_in][bot_in];"
-                f"[top_in]{left_crop},scale=1080:960[top];"
-                f"[bot_in]{right_crop},scale=1080:960[bot];"
-                f"[top][bot]vstack=inputs=2,ass=clip{n}.ass[v]"
-            )
-        else:
-            fc = (
-                f"[0:v]split=2[top_in][bot_in];"
-                f"[top_in]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[top];"
-                f"[bot_in]scale=1080:960:force_original_aspect_ratio=increase,crop=1080:960[bot];"
-                f"[top][bot]vstack=inputs=2,ass=clip{n}.ass[v]"
-            )
+                sh_track = [[round(max(0.0, p[0] - s0), 3), p[1]] for p in (sh.get("track") or [])]
+                fc_parts.append(
+                    f"[{i}:v]trim=duration={dur:.3f},setpts=PTS-STARTPTS,"
+                    f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:{_crop_x(sh_track)}:0,"
+                    f"scale=1080:1920,setsar=1[v{i}]"
+                )
+            v_labels.append(f"[v{i}]")
+
+        aud_idx = len(shots)
+        cmd += ["-ss", f"{clip_start:.3f}", "-t", f"{clip_dur:.3f}", "-i", video_path]
+        fc_parts.append(f"{''.join(v_labels)}concat=n={len(shots)}:v=1:a=0,ass=clip{n}.ass[v]")
         if bgm:
-            fc += ";[0:a]volume=1[a0];[1:a]volume=0.12[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]"
-            cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]"]
+            bgm_idx = aud_idx + 1
+            cmd += ["-stream_loop", "-1", "-i", str(Path(bgm).resolve())]
+            fc_parts.append(
+                f"[{aud_idx}:a]volume=1[a0];[{bgm_idx}:a]volume=0.12[a1];"
+                "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]"
+            )
+            cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v]", "-map", "[a]", "-t", f"{clip_dur:.3f}"]
         else:
-            cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
+            cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v]", "-map", f"{aud_idx}:a?", "-t", f"{clip_dur:.3f}"]
     else:
-        scale = ",scale=1080:1920" if quality == "fhd" else ""
-        vf = (f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:{_crop_x(clip.get('track') or [])}:0"
-              f"{scale},ass=clip{n}.ass")
+        use_split = speaker_mode == "split" or (speaker_mode == "auto" and bool(speakers.get("dual")))
+        cmd = ["ffmpeg", "-y", "-ss", f"{clip_start:.3f}", "-i", video_path]
         if bgm:
-            cmd += ["-filter_complex", f"[0:v]{vf}[v];[0:a]volume=1[a0];[1:a]volume=0.12[a1];"
-                    "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]", "-map", "[v]", "-map", "[a]"]
+            cmd += ["-stream_loop", "-1", "-i", str(Path(bgm).resolve())]
+        cmd += ["-t", f"{clip_dur:.3f}"]
+        if use_split:
+            W, H = _video_size(video)
+            fc = _split_filter(
+                W, H,
+                float(speakers.get("left", 0.25)), float(speakers.get("left_y", 0.38)),
+                float(speakers.get("right", 0.75)), float(speakers.get("right_y", 0.38)),
+                speakers.get("seam"),
+                "[0:v]", "[top_in]", "[bot_in]", "[top]", "[bot]", "[v]",
+                suffix=f",ass=clip{n}.ass",
+            )
+            if bgm:
+                fc += ";[0:a]volume=1[a0];[1:a]volume=0.12[a1];[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]"
+                cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "[a]"]
+            else:
+                cmd += ["-filter_complex", fc, "-map", "[v]", "-map", "0:a?"]
         else:
-            cmd += ["-vf", vf]
+            scale = ",scale=1080:1920" if quality == "fhd" else ""
+            vf = (f"crop=trunc(min(iw\\,ih*9/16)/2)*2:trunc(ih/2)*2:{_crop_x(clip.get('track') or [])}:0"
+                  f"{scale},ass=clip{n}.ass")
+            if bgm:
+                cmd += ["-filter_complex", f"[0:v]{vf}[v];[0:a]volume=1[a0];[1:a]volume=0.12[a1];"
+                        "[a0][a1]amix=inputs=2:duration=first:dropout_transition=0[a]", "-map", "[v]", "-map", "[a]"]
+            else:
+                cmd += ["-vf", vf]
     cmd += ["-c:v", "libx264", "-crf", str(crf), "-preset", "medium", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", f"clip{n}.mp4"]
     r = subprocess.run(cmd, cwd=out, capture_output=True, text=True)
     if r.returncode:
